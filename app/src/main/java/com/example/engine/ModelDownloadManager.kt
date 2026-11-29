@@ -38,7 +38,8 @@ import kotlin.coroutines.coroutineContext
  */
 class ModelDownloadManager(
     private val context: Context,
-    private val dao: AnimeDubDao
+    private val dao: AnimeDubDao,
+    private val voxCpm2Engine: VoxCpm2TtsEngine? = null
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -142,7 +143,7 @@ class ModelDownloadManager(
                 VerifiedModelCatalog.RUNTIME_ANDROID_LOCAL,
                 VerifiedModelCatalog.RUNTIME_UNSUPPORTED_ON_ANDROID -> spec
                 else -> {
-                    // On-device downloadable ONNX package (e.g., Silero VAD ONNX)
+                    // On-device downloadable package (VoxCPM2 Native GGUF or Silero VAD ONNX)
                     val existing = existingById[spec.modelId]
                     val diskStatuses = inspectLocalFiles(spec)
                     val completeBytes = diskStatuses.sumOf { it.actualBytesOnDisk }
@@ -151,36 +152,102 @@ class ModelDownloadManager(
                     val presentCount = diskStatuses.count { it.isPresentAndSized }
 
                     when {
+                        spec.modelId == VerifiedModelCatalog.VOXCPM2_MODEL_ID && !VoxCpm2NativeBridge.isArm64V8aDevice() -> {
+                            spec.copy(
+                                downloadState = VerifiedModelCatalog.STATE_FAILED,
+                                downloadProgressPercent = if (presentCount == diskStatuses.size && diskStatuses.isNotEmpty()) 100 else 0,
+                                downloadedBytes = totalOnDisk,
+                                verifiedFilesCount = presentCount,
+                                localFilePath = if (totalOnDisk > 0L) getModelDirectory(spec.modelId).absolutePath else "",
+                                verificationLevel = "DEVICE_INCOMPATIBLE",
+                                statusNote = "Incompatible device ABI (${VoxCpm2NativeBridge.deviceAbiSummary()}). VoxCPM2 native GGUF runtime requires an arm64-v8a Android device."
+                            )
+                        }
                         presentCount == diskStatuses.size && diskStatuses.isNotEmpty() -> {
-                            val onnxFile = File(getModelDirectory(spec.modelId), "onnx/model.onnx")
-                            val loadCheck = if (spec.modelId == "silero_vad_onnx") {
-                                SileroVadOnnxEngine.verifyModelLoadable(onnxFile)
-                            } else {
-                                Result.success("Runtime verified")
-                            }
-                            if (loadCheck.isSuccess) {
-                                val level = computeVerificationLevel(VerifiedModelCatalog.parseManifest(spec.filesManifestJson))
-                                spec.copy(
-                                    downloadState = VerifiedModelCatalog.STATE_READY,
-                                    downloadProgressPercent = 100,
-                                    downloadedBytes = completeBytes,
-                                    verifiedFilesCount = presentCount,
-                                    installedVersion = existing?.installedVersion?.ifBlank { spec.modelVersion } ?: spec.modelVersion,
-                                    localFilePath = getModelDirectory(spec.modelId).absolutePath,
-                                    sha256Checksum = existing?.sha256Checksum.orEmpty(),
-                                    verificationLevel = level,
-                                    statusNote = "READY: All $presentCount/${diskStatuses.size} files verified & ${loadCheck.getOrThrow()}."
-                                )
-                            } else {
-                                spec.copy(
-                                    downloadState = VerifiedModelCatalog.STATE_FAILED,
-                                    downloadProgressPercent = 100,
-                                    downloadedBytes = completeBytes,
-                                    verifiedFilesCount = presentCount,
-                                    localFilePath = getModelDirectory(spec.modelId).absolutePath,
-                                    verificationLevel = "LOAD_FAILED",
-                                    statusNote = "Files downloaded on disk but ONNX Runtime failed to load: ${loadCheck.exceptionOrNull()?.localizedMessage}"
-                                )
+                            when (spec.modelId) {
+                                "silero_vad_onnx" -> {
+                                    val onnxFile = File(getModelDirectory(spec.modelId), "onnx/model.onnx")
+                                    val loadCheck = SileroVadOnnxEngine.verifyModelLoadable(onnxFile)
+                                    if (loadCheck.isSuccess) {
+                                        val level = computeVerificationLevel(VerifiedModelCatalog.parseManifest(spec.filesManifestJson))
+                                        spec.copy(
+                                            downloadState = VerifiedModelCatalog.STATE_READY,
+                                            downloadProgressPercent = 100,
+                                            downloadedBytes = completeBytes,
+                                            verifiedFilesCount = presentCount,
+                                            installedVersion = existing?.installedVersion?.ifBlank { spec.modelVersion } ?: spec.modelVersion,
+                                            localFilePath = getModelDirectory(spec.modelId).absolutePath,
+                                            sha256Checksum = existing?.sha256Checksum.orEmpty(),
+                                            verificationLevel = level,
+                                            statusNote = "READY: All $presentCount/${diskStatuses.size} files verified & ${loadCheck.getOrThrow()}."
+                                        )
+                                    } else {
+                                        spec.copy(
+                                            downloadState = VerifiedModelCatalog.STATE_FAILED,
+                                            downloadProgressPercent = 100,
+                                            downloadedBytes = completeBytes,
+                                            verifiedFilesCount = presentCount,
+                                            localFilePath = getModelDirectory(spec.modelId).absolutePath,
+                                            verificationLevel = "LOAD_FAILED",
+                                            statusNote = "Files downloaded on disk but ONNX Runtime failed to load: ${loadCheck.exceptionOrNull()?.localizedMessage}"
+                                        )
+                                    }
+                                }
+                                VerifiedModelCatalog.VOXCPM2_MODEL_ID -> {
+                                    // Preserve verified READY state across launches when both exact-sized GGUFs are on disk
+                                    // and previously passed SHA-256 + native init; otherwise require explicit Verify before READY.
+                                    val libCheck = VoxCpm2NativeBridge.ensureNativeLibraryLoaded()
+                                    if (libCheck.isFailure) {
+                                        spec.copy(
+                                            downloadState = VerifiedModelCatalog.STATE_FAILED,
+                                            downloadProgressPercent = 100,
+                                            downloadedBytes = completeBytes,
+                                            verifiedFilesCount = presentCount,
+                                            localFilePath = getModelDirectory(spec.modelId).absolutePath,
+                                            verificationLevel = "NATIVE_LIB_ERROR",
+                                            statusNote = "GGUF files present on disk, but native library failed to load: ${libCheck.exceptionOrNull()?.localizedMessage}"
+                                        )
+                                    } else if (existing?.downloadState == VerifiedModelCatalog.STATE_READY &&
+                                        existing.verificationLevel == "VERIFIED_SHA256" &&
+                                        existing.sha256Checksum.equals(VerifiedModelCatalog.VOXCPM2_BASE_LM_SHA256, ignoreCase = true)
+                                    ) {
+                                        spec.copy(
+                                            downloadState = VerifiedModelCatalog.STATE_READY,
+                                            downloadProgressPercent = 100,
+                                            downloadedBytes = completeBytes,
+                                            verifiedFilesCount = presentCount,
+                                            installedVersion = existing.installedVersion.ifBlank { spec.modelVersion },
+                                            localFilePath = getModelDirectory(spec.modelId).absolutePath,
+                                            sha256Checksum = existing.sha256Checksum,
+                                            verificationLevel = existing.verificationLevel,
+                                            statusNote = "READY: Both VoxCPM2 GGUF files verified (2.83 GB) & arm64-v8a native library loaded."
+                                        )
+                                    } else {
+                                        spec.copy(
+                                            downloadState = VerifiedModelCatalog.STATE_DOWNLOADED,
+                                            downloadProgressPercent = 100,
+                                            downloadedBytes = completeBytes,
+                                            verifiedFilesCount = presentCount,
+                                            localFilePath = getModelDirectory(spec.modelId).absolutePath,
+                                            verificationLevel = "PENDING_VERIFICATION",
+                                            statusNote = "Both VoxCPM2 GGUF files found on disk (${formatCompactSize(completeBytes)}). Tap Verify to run SHA-256 & native runtime initialization."
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    val level = computeVerificationLevel(VerifiedModelCatalog.parseManifest(spec.filesManifestJson))
+                                    spec.copy(
+                                        downloadState = VerifiedModelCatalog.STATE_READY,
+                                        downloadProgressPercent = 100,
+                                        downloadedBytes = completeBytes,
+                                        verifiedFilesCount = presentCount,
+                                        installedVersion = existing?.installedVersion?.ifBlank { spec.modelVersion } ?: spec.modelVersion,
+                                        localFilePath = getModelDirectory(spec.modelId).absolutePath,
+                                        sha256Checksum = existing?.sha256Checksum.orEmpty(),
+                                        verificationLevel = level,
+                                        statusNote = "READY: All $presentCount/${diskStatuses.size} files verified."
+                                    )
+                                }
                             }
                         }
                         totalOnDisk > 0L -> {
@@ -333,16 +400,28 @@ class ModelDownloadManager(
             val totalExpectedBytes = artifacts.sumOf { it.expectedBytes.coerceAtLeast(0L) }
             val modelDir = getModelDirectory(model.modelId).apply { mkdirs() }
 
-            // Check storage space
-            val alreadyCompleteBytes = artifacts.sumOf { art ->
-                val f = File(modelDir, art.relativePath)
-                if (f.exists() && f.length() == art.expectedBytes) f.length() else 0L
+            if (model.modelId == VerifiedModelCatalog.VOXCPM2_MODEL_ID && !VoxCpm2NativeBridge.isArm64V8aDevice()) {
+                val msg = "Device ABI (${VoxCpm2NativeBridge.deviceAbiSummary()}) is not arm64-v8a. VoxCPM2 native GGUF runtime cannot run on this device."
+                dao.updateModel(model.copy(downloadState = VerifiedModelCatalog.STATE_FAILED, verificationLevel = "DEVICE_INCOMPATIBLE", statusNote = msg))
+                return@withContext Result.failure(UnsupportedOperationException(msg))
             }
-            val remainingToDownload = (totalExpectedBytes - alreadyCompleteBytes).coerceAtLeast(0L)
+
+            // Check storage space (reserve 250 MB headroom for multi-GB GGUF packages, 25 MB for small ONNX)
+            val alreadyOnDiskBytes = artifacts.sumOf { art ->
+                val f = File(modelDir, art.relativePath)
+                val p = File(modelDir, "${art.relativePath}.part")
+                when {
+                    f.exists() && f.length() == art.expectedBytes -> f.length()
+                    p.exists() && p.length() <= art.expectedBytes -> p.length()
+                    else -> 0L
+                }
+            }
+            val remainingToDownload = (totalExpectedBytes - alreadyOnDiskBytes).coerceAtLeast(0L)
             val freeBytes = getAvailableStorageBytes()
-            val safetyMarginBytes = 25L * 1000L * 1000L
+            val safetyMarginBytes = if (totalExpectedBytes >= 500_000_000L) 250L * 1000L * 1000L else 25L * 1000L * 1000L
             if (freeBytes < remainingToDownload + safetyMarginBytes) {
-                val msg = "Insufficient device storage: Needs ${formatCompactSize(remainingToDownload)} (+25 MB headroom), available ${formatCompactSize(freeBytes)}."
+                val headroomLabel = if (totalExpectedBytes >= 500_000_000L) "250 MB" else "25 MB"
+                val msg = "Insufficient device storage: Needs ${formatCompactSize(remainingToDownload)} (+$headroomLabel headroom), available ${formatCompactSize(freeBytes)}."
                 val failed = model.copy(downloadState = VerifiedModelCatalog.STATE_FAILED, statusNote = msg)
                 dao.updateModel(failed)
                 return@withContext Result.failure(IllegalStateException(msg))
@@ -509,7 +588,12 @@ class ModelDownloadManager(
                 verifiedCount++
             }
 
-            // Transition to LOADING: genuinely load the model into ONNX Runtime before marking READY!
+            // Transition to LOADING: genuinely load the model into its native/ONNX runtime before marking READY!
+            val runtimeName = if (model.modelId == VerifiedModelCatalog.VOXCPM2_MODEL_ID) {
+                "native llama.cpp-omni VoxCPM2 runtime"
+            } else {
+                "ONNX Runtime Mobile"
+            }
             dao.updateModel(
                 model.copy(
                     downloadState = VerifiedModelCatalog.STATE_LOADING,
@@ -517,15 +601,11 @@ class ModelDownloadManager(
                     downloadedBytes = cumulativeVerifiedBytes,
                     verifiedFilesCount = verifiedCount,
                     localFilePath = modelDir.absolutePath,
-                    statusNote = "Loading ${model.modelName} into ONNX Runtime Mobile to verify runtime compatibility..."
+                    statusNote = "Loading ${model.modelName} into $runtimeName to verify runtime initialization..."
                 )
             )
 
-            val loadResult = if (model.modelId == "silero_vad_onnx") {
-                SileroVadOnnxEngine.verifyModelLoadable(File(modelDir, "onnx/model.onnx"))
-            } else {
-                Result.success("Model files verified")
-            }
+            val loadResult = verifyModelRuntimeLoad(model.modelId, modelDir)
 
             if (loadResult.isFailure) {
                 val failed = model.copy(
@@ -536,7 +616,7 @@ class ModelDownloadManager(
                     localFilePath = modelDir.absolutePath,
                     sha256Checksum = primarySha256,
                     verificationLevel = "LOAD_FAILED",
-                    statusNote = "SHA-256 passed, but ONNX Runtime failed to load model: ${loadResult.exceptionOrNull()?.localizedMessage}"
+                    statusNote = "SHA-256 passed, but $runtimeName failed to initialize: ${loadResult.exceptionOrNull()?.localizedMessage}"
                 )
                 dao.updateModel(failed)
                 return@withContext Result.failure(loadResult.exceptionOrNull()!!)
@@ -637,19 +717,20 @@ class ModelDownloadManager(
             verifiedBytes += file.length()
         }
 
-        dao.updateModel(model.copy(downloadState = VerifiedModelCatalog.STATE_LOADING, statusNote = "Testing live ONNX Runtime session load..."))
-        val loadCheck = if (model.modelId == "silero_vad_onnx") {
-            SileroVadOnnxEngine.verifyModelLoadable(File(modelDir, "onnx/model.onnx"))
+        val runtimeName = if (model.modelId == VerifiedModelCatalog.VOXCPM2_MODEL_ID) {
+            "native llama.cpp-omni VoxCPM2 runtime"
         } else {
-            Result.success("Verified")
+            "ONNX Runtime Mobile"
         }
+        dao.updateModel(model.copy(downloadState = VerifiedModelCatalog.STATE_LOADING, statusNote = "Testing live $runtimeName initialization..."))
+        val loadCheck = verifyModelRuntimeLoad(model.modelId, modelDir)
         if (loadCheck.isFailure) {
             val failed = model.copy(
                 downloadState = VerifiedModelCatalog.STATE_FAILED,
                 verifiedFilesCount = verifiedCount,
                 downloadedBytes = verifiedBytes,
                 verificationLevel = "LOAD_FAILED",
-                statusNote = "Files match SHA-256, but ONNX Runtime failed to load: ${loadCheck.exceptionOrNull()?.localizedMessage}"
+                statusNote = "Files match SHA-256, but $runtimeName failed to initialize: ${loadCheck.exceptionOrNull()?.localizedMessage}"
             )
             dao.updateModel(failed)
             return@withContext Result.failure(loadCheck.exceptionOrNull()!!)
@@ -671,8 +752,25 @@ class ModelDownloadManager(
         Result.success(verified)
     }
 
+    private suspend fun verifyModelRuntimeLoad(modelId: String, modelDir: File): Result<String> {
+        return when (modelId) {
+            "silero_vad_onnx" -> SileroVadOnnxEngine.verifyModelLoadable(File(modelDir, "onnx/model.onnx"))
+            VerifiedModelCatalog.VOXCPM2_MODEL_ID -> {
+                val engine = voxCpm2Engine ?: VoxCpm2TtsEngine(context)
+                engine.verifyModelLoadable(
+                    baseLmFile = File(modelDir, VerifiedModelCatalog.VOXCPM2_BASE_LM_FILENAME),
+                    acousticFile = File(modelDir, VerifiedModelCatalog.VOXCPM2_ACOUSTIC_FILENAME)
+                )
+            }
+            else -> Result.success("Model files verified")
+        }
+    }
+
     suspend fun deleteInstalledModel(modelId: String): ModelManifestEntity? = withContext(Dispatchers.IO) {
         cancelDownload(modelId)
+        if (modelId == VerifiedModelCatalog.VOXCPM2_MODEL_ID) {
+            voxCpm2Engine?.unloadModel("VoxCPM2 model files deleted by user")
+        }
         val model = dao.getModelById(modelId) ?: return@withContext null
         val modelDir = getModelDirectory(model.modelId)
         if (modelDir.exists()) {

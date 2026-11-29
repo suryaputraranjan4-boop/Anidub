@@ -91,7 +91,11 @@ class ExampleUnitTest {
     @Test
     fun verifyAndroidOnlyModelCatalogHonestyAndExactSizes() {
         val catalog = com.example.engine.VerifiedModelCatalog.buildVerifiedModelCatalog()
-        assertEquals("Expected 12 catalog entries (5 local + 1 Direct Gemini + 6 unsupported desktop PyTorch)", 12, catalog.size)
+        assertEquals(
+            "Expected 10 catalog entries (2 downloadable neural + 1 Direct Gemini + 3 built-in local + 4 unsupported desktop PyTorch)",
+            10,
+            catalog.size
+        )
 
         for (model in catalog) {
             val files = com.example.engine.VerifiedModelCatalog.parseManifest(model.filesManifestJson)
@@ -111,9 +115,28 @@ class ExampleUnitTest {
             assertEquals("Manifest round-trip mismatch for ${model.modelId}", files, reparsed)
         }
 
-        // Only Silero VAD ONNX should be downloadable on Android
+        // Only VoxCPM2 GGUF and Silero VAD ONNX should be downloadable on Android
         val downloadable = catalog.filter { com.example.engine.VerifiedModelCatalog.isDownloadablePackage(it) }
-        assertEquals(listOf("silero_vad_onnx"), downloadable.map { it.modelId })
+        assertEquals(listOf("voxcpm2_gguf", "silero_vad_onnx"), downloadable.map { it.modelId })
+
+        val voxcpm2 = catalog.first { it.modelId == "voxcpm2_gguf" }
+        assertEquals(2_827_471_232L, voxcpm2.expectedSizeBytes)
+        assertEquals(2, voxcpm2.totalFilesCount)
+        assertEquals(com.example.engine.VerifiedModelCatalog.RUNTIME_LLAMA_CPP_OMNI_GGUF, voxcpm2.runtimeCompatibility)
+        val voxFiles = com.example.engine.VerifiedModelCatalog.parseManifest(voxcpm2.filesManifestJson)
+        assertEquals(2, voxFiles.size)
+        assertEquals("VoxCPM2-BaseLM-Q4_K_M.gguf", voxFiles[0].filename)
+        assertEquals(1_002_374_880L, voxFiles[0].expectedBytes)
+        assertEquals(
+            "75806a47e11d48499a9ebcb9c0ca0750117975d08364043ecf7229625aaa160d",
+            voxFiles[0].expectedSha256
+        )
+        assertEquals("VoxCPM2-Acoustic-F16.gguf", voxFiles[1].filename)
+        assertEquals(1_825_096_352L, voxFiles[1].expectedBytes)
+        assertEquals(
+            "5bde898488ad635ff55d24da53543768fa33d5e5cdc538ce190e5ef831038e85",
+            voxFiles[1].expectedSha256
+        )
 
         val silero = catalog.first { it.modelId == "silero_vad_onnx" }
         assertEquals(2_244_097L, silero.expectedSizeBytes)
@@ -134,15 +157,10 @@ class ExampleUnitTest {
         assertEquals(com.example.engine.VerifiedModelCatalog.RUNTIME_UNSUPPORTED_ON_ANDROID, whisperX.runtimeCompatibility)
         assertEquals("UNSUPPORTED_ON_ANDROID", whisperX.downloadState)
 
-        // Chatterbox Multilingual V3 & F5-Hindi-24KHz must both be honestly UNSUPPORTED_ON_ANDROID
-        val chatterbox = catalog.first { it.modelId == "chatterbox_multilingual_v3" }
-        assertEquals(com.example.engine.VerifiedModelCatalog.RUNTIME_UNSUPPORTED_ON_ANDROID, chatterbox.runtimeCompatibility)
-        assertEquals("UNSUPPORTED_ON_ANDROID", chatterbox.downloadState)
-
-        val f5Hindi = catalog.first { it.modelId == "f5_tts_hindi_24khz" }
-        assertEquals(632_168_396L, f5Hindi.expectedSizeBytes)
-        assertEquals(com.example.engine.VerifiedModelCatalog.RUNTIME_UNSUPPORTED_ON_ANDROID, f5Hindi.runtimeCompatibility)
-        assertEquals("UNSUPPORTED_ON_ANDROID", f5Hindi.downloadState)
+        // All legacy TTS catalog entries MUST be completely absent
+        assertTrue(catalog.none { it.modelId == "android_system_tts_fallback" })
+        assertTrue(catalog.none { it.modelId == "chatterbox_multilingual_v3" })
+        assertTrue(catalog.none { it.modelId == "f5_tts_hindi_24khz" })
 
         // Duplicate WeSpeaker entry must not exist
         assertTrue(catalog.none { it.modelId == "wespeaker_voxceleb_resnet34_lm" })
@@ -655,17 +673,19 @@ class ExampleUnitTest {
         assertEquals("सीनियर", parsed[1].preferredMixedScript)
         assertEquals("GLOBAL", parsed[1].dictionaryLevel)
 
-        // Verify TTS engine capability honesty
-        val androidTts = HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.first { it.engineId == "Android-Speech-TTS" }
-        assertEquals(true, androidTts.isSupportedOnAndroid)
-        assertEquals(false, androidTts.supportsVoiceCloning)
-        assertEquals(false, androidTts.supportsReferenceAudio)
-
-        val chatterbox = HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.first { it.engineId == "Chatterbox-Multilingual-V3" }
-        assertEquals(false, chatterbox.isSupportedOnAndroid)
-
-        val f5 = HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.first { it.engineId == "F5-Hindi-24KHz" }
-        assertEquals(false, f5.isSupportedOnAndroid)
+        // Verify VoxCPM2 is the SOLE TTS engine with full capabilities
+        assertEquals(
+            "VoxCPM2 must be the only registered TTS engine",
+            1,
+            HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.size
+        )
+        val vox = HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.single()
+        assertEquals(HinglishTtsNormalizer.VOXCPM2_ENGINE_ID, vox.engineId)
+        assertEquals(48000, vox.outputSampleRateHz)
+        assertEquals(true, vox.isSupportedOnAndroid)
+        assertEquals(true, vox.supportsVoiceCloning)
+        assertEquals(true, vox.supportsReferenceAudio)
+        assertEquals(true, vox.supportsNeuralEmotionControl)
     }
 
     @Test
@@ -847,6 +867,121 @@ class ExampleUnitTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyVoxCpm2EmotionControlPrefixAndPromptSeparation() {
+        val visibleDisplay = "मुझे इस Dungeon के अंदर जाना है!"
+        val neutralPrefix = HinglishTtsNormalizer.buildVoxCpm2EmotionControlPrefix("NEUTRAL", "")
+        assertEquals("NEUTRAL emotion with no style note should not add a control prefix", "", neutralPrefix)
+
+        val angryPrefix = HinglishTtsNormalizer.buildVoxCpm2EmotionControlPrefix("ANGRY", "fierce anime hero")
+        assertTrue("Non-neutral emotion prefix must be parenthesized for VoxCPM2", angryPrefix.startsWith("(") && angryPrefix.endsWith(")"))
+        assertTrue("Prefix must include speaker style guidance", angryPrefix.contains("fierce anime hero"))
+
+        val (composedText, prefixApplied) = HinglishTtsNormalizer.composeVoxCpm2InputText(
+            pronunciationText = visibleDisplay,
+            emotion = "WHISPERING",
+            speakingStyle = "",
+            applyStylePrefix = true
+        )
+        assertEquals(true, prefixApplied)
+        assertTrue("Composed prompt must carry parenthesized style prefix", composedText.startsWith("(") && composedText.contains(visibleDisplay))
+
+        // Continuation mode disables style prefix (applyStylePrefix = false) so it doesn't collide with reference transcript
+        val (continuationText, continuationPrefixApplied) = HinglishTtsNormalizer.composeVoxCpm2InputText(
+            pronunciationText = visibleDisplay,
+            emotion = "ANGRY",
+            speakingStyle = "hero",
+            applyStylePrefix = false
+        )
+        assertEquals(false, continuationPrefixApplied)
+        assertEquals("Continuation mode must pass raw pronunciation text without style prefix", visibleDisplay, continuationText)
+    }
+
+    @Test
+    fun verifyVoxCpm2StrictConsentGatedCloningDecision() {
+        val tempDir = java.nio.file.Files.createTempDirectory("vox_consent_test").toFile()
+        try {
+            val sr = 48000
+            val tone = ShortArray(sr) { i ->
+                (sin(2.0 * PI * 210.0 * (i.toDouble() / sr)) * 12000).toInt().toShort()
+            }
+            val validRefWav = java.io.File(tempDir, "ref_voice.wav")
+            AudioDspEngine.writeWavFile(validRefWav, PcmAudioBuffer(tone, sr, 1))
+
+            // 1. Auto-extracted clip with rightsConsentConfirmed = false MUST block cloning
+            val unconsented = com.example.data.local.SpeakerProfileEntity(
+                projectId = 1L,
+                episodeId = 1L,
+                speakerLabel = "A",
+                characterName = "Speaker A",
+                f0MinHz = 120f,
+                f0MaxHz = 260f,
+                f0MeanHz = 190f,
+                f0StdHz = 22f,
+                spectralCentroidHz = 1450f,
+                timbreDescriptor = "Balanced",
+                speakingSpeedSylPerSec = 4.2f,
+                voiceTexture = "Clear",
+                speakingStyle = "Natural",
+                dominantEmotion = "NEUTRAL",
+                speakerEmbeddingJson = "[]",
+                voiceReferencePath = validRefWav.absolutePath,
+                voiceReferenceId = "ref-a-1",
+                rightsConsentConfirmed = false
+            )
+            val blocked = com.example.engine.VoxCpm2TtsEngine.resolveCloningDecision(unconsented)
+            assertEquals(com.example.engine.VoxCpm2CloningMode.NONE, blocked.mode)
+            assertEquals(null, blocked.referenceWavPath)
+
+            // 2. Consented speaker with valid WAV and blank transcript -> CONTROLLABLE_CLONE
+            val consentedControllable = unconsented.copy(rightsConsentConfirmed = true, referenceTranscript = "")
+            val controllable = com.example.engine.VoxCpm2TtsEngine.resolveCloningDecision(consentedControllable)
+            assertEquals(com.example.engine.VoxCpm2CloningMode.CONTROLLABLE_CLONE, controllable.mode)
+            assertEquals(validRefWav.absolutePath, controllable.referenceWavPath)
+            assertEquals(null, controllable.referenceTranscript)
+
+            // 3. Consented speaker with valid WAV and non-blank transcript -> CONTINUATION
+            val consentedContinuation = unconsented.copy(
+                rightsConsentConfirmed = true,
+                referenceTranscript = "यह मेरी reference आवाज़ है।"
+            )
+            val continuation = com.example.engine.VoxCpm2TtsEngine.resolveCloningDecision(consentedContinuation)
+            assertEquals(com.example.engine.VoxCpm2CloningMode.CONTINUATION, continuation.mode)
+            assertEquals(validRefWav.absolutePath, continuation.referenceWavPath)
+            assertEquals("यह मेरी reference आवाज़ है।", continuation.referenceTranscript)
+
+            // 4. Consented speaker with corrupt/non-WAV reference file -> safely falls back to standalone NONE
+            val badRef = java.io.File(tempDir, "corrupt.wav").apply { writeText("INVALID_WAV_BYTES") }
+            val badDecision = com.example.engine.VoxCpm2TtsEngine.resolveCloningDecision(
+                unconsented.copy(rightsConsentConfirmed = true, voiceReferencePath = badRef.absolutePath)
+            )
+            assertEquals(com.example.engine.VoxCpm2CloningMode.NONE, badDecision.mode)
+            assertEquals(null, badDecision.referenceWavPath)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyVoxCpm2Native48kHzResamplingToProjectSampleRates() {
+        val sr48 = 48000
+        val samples48 = ShortArray(sr48) { i ->
+            (sin(2.0 * PI * 300.0 * (i.toDouble() / sr48)) * 14000).toInt().toShort()
+        }
+        val pcm48 = PcmAudioBuffer(samples48, sr48, 1)
+
+        val resampled24 = AudioDspEngine.resampleMono(pcm48, 24000)
+        assertEquals(24000, resampled24.sampleRateHz)
+        assertTrue("Resampled 24 kHz duration should stay ~1000 ms, got ${resampled24.durationMs}", kotlin.math.abs(resampled24.durationMs - 1000L) <= 10L)
+        assertTrue("Resampled 24 kHz audio must remain audible", AudioDspEngine.computePeakDbfs(resampled24) > -15f)
+
+        val resampled441 = AudioDspEngine.resampleMono(pcm48, 44100)
+        assertEquals(44100, resampled441.sampleRateHz)
+        assertTrue("Resampled 44.1 kHz duration should stay ~1000 ms, got ${resampled441.durationMs}", kotlin.math.abs(resampled441.durationMs - 1000L) <= 10L)
+        assertTrue("Resampled 44.1 kHz audio must remain audible", AudioDspEngine.computePeakDbfs(resampled441) > -15f)
+    }
 }
+
 
 

@@ -449,7 +449,7 @@ fun ModelLibraryScreen(viewModel: StudioViewModel) {
             )
         }
 
-        // Section 1: On-Device Android & ONNX Runtime Models
+        // Section 1: On-Device Android, Native GGUF & ONNX Runtime Models
         item {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -457,7 +457,7 @@ fun ModelLibraryScreen(viewModel: StudioViewModel) {
                 modifier = Modifier.padding(top = 6.dp)
             ) {
                 Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = StudioEmerald, modifier = Modifier.size(18.dp))
-                Text("On-Device Android & ONNX Runtime (${onDeviceLocalModels.size})", style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
+                Text("On-Device Android, Native GGUF & ONNX (${onDeviceLocalModels.size})", style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
             }
         }
         items(onDeviceLocalModels, key = { it.modelId }) { model ->
@@ -550,7 +550,7 @@ private fun ModelLibraryCard(
     val isDownloadable = remember(model) { VerifiedModelCatalog.isDownloadablePackage(model) }
     val isDirectGemini = model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_DIRECT_GEMINI_API
     val isUnsupported = model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_UNSUPPORTED_ON_ANDROID
-    val isBusy = model.downloadState in setOf("DOWNLOADING", "DOWNLOADED", "VERIFYING", "LOADING", "PROCESSING")
+    val isBusy = model.downloadState in setOf("DOWNLOADING", "VERIFYING", "LOADING", "PROCESSING")
     val isReady = model.downloadState in setOf("READY", "INSTALLED", "BUILT_IN")
     val stateColor = statusColorFor(model.downloadState)
     val remainingBytes = if (model.isSizeKnown && model.expectedSizeBytes > 0L) {
@@ -583,6 +583,7 @@ private fun ModelLibraryCard(
                 isDirectGemini && isReady -> "VERIFIED CONNECTED"
                 isDirectGemini -> model.downloadState.replace('_', ' ')
                 model.downloadState == "BUILT_IN" -> "BUILT-IN"
+                isReady && model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_LLAMA_CPP_OMNI_GGUF -> "READY (GGUF)"
                 isReady && model.verificationLevel == "VERIFIED_SHA256" -> "READY (ONNX)"
                 isReady -> "READY"
                 else -> model.downloadState.replace('_', ' ')
@@ -772,8 +773,9 @@ fun ModelDetailScreen(viewModel: StudioViewModel) {
         val isDownloadable = remember(model) { VerifiedModelCatalog.isDownloadablePackage(model) }
         val isDirectGemini = model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_DIRECT_GEMINI_API
         val isUnsupported = model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_UNSUPPORTED_ON_ANDROID
-        val isBusy = model.downloadState in setOf("DOWNLOADING", "DOWNLOADED", "VERIFYING", "LOADING", "PROCESSING")
+        val isBusy = model.downloadState in setOf("DOWNLOADING", "VERIFYING", "LOADING", "PROCESSING")
         val isReady = model.downloadState in setOf("READY", "INSTALLED")
+        val isDownloadedUnverified = model.downloadState == VerifiedModelCatalog.STATE_DOWNLOADED
         val diskStatuses = remember(model.modelId, model.filesManifestJson, model.downloadedBytes, model.downloadState) {
             viewModel.modelDownloadManager.inspectLocalFiles(model)
         }
@@ -839,8 +841,13 @@ fun ModelDetailScreen(viewModel: StudioViewModel) {
                         DetailRow("Device Storage Directory", model.localFilePath, mono = true)
                     }
                     if (isDownloadable) {
+                        val isGguf = model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_LLAMA_CPP_OMNI_GGUF
                         val verLabel = when (model.verificationLevel) {
-                            "VERIFIED_SHA256" -> "SHA-256 cryptographic digest + ONNX Runtime OrtSession load verified"
+                            "VERIFIED_SHA256" -> if (isGguf) {
+                                "SHA-256 cryptographic digest + native llama.cpp-omni VoxCPM2 init verified"
+                            } else {
+                                "SHA-256 cryptographic digest + ONNX Runtime OrtSession load verified"
+                            }
                             "VERIFIED_SIZE_ONLY" -> "Exact byte size verified"
                             else -> "Unverified / Not downloaded"
                         }
@@ -966,9 +973,10 @@ fun ModelDetailScreen(viewModel: StudioViewModel) {
                                 Text("Pause / Cancel Download", color = StudioAmber)
                             }
                         } else {
+                            val isGguf = model.runtimeCompatibility == VerifiedModelCatalog.RUNTIME_LLAMA_CPP_OMNI_GGUF
                             Button(
                                 onClick = {
-                                    if (isReady) {
+                                    if (isReady || isDownloadedUnverified) {
                                         viewModel.verifyModelIntegrity(model.modelId)
                                     } else {
                                         viewModel.downloadModel(model.modelId)
@@ -979,16 +987,17 @@ fun ModelDetailScreen(viewModel: StudioViewModel) {
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isReady) Icons.Default.VerifiedUser else Icons.Default.Download,
+                                    imageVector = if (isReady || isDownloadedUnverified) Icons.Default.VerifiedUser else Icons.Default.Download,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     when {
-                                        isReady -> "Re-Verify SHA-256 & ONNX Load"
+                                        isReady -> if (isGguf) "Re-Verify SHA-256 & Native Load" else "Re-Verify SHA-256 & ONNX Load"
+                                        isDownloadedUnverified -> if (isGguf) "Verify SHA-256 & Native Init" else "Verify SHA-256 & ONNX Load"
                                         model.downloadedBytes > 0L -> "Resume Download"
-                                        else -> "Download & Verify ONNX Model"
+                                        else -> if (isGguf) "Download & Verify VoxCPM2 GGUF" else "Download & Verify ONNX Model"
                                     }
                                 )
                             }
@@ -1158,8 +1167,6 @@ fun SettingsScreen(viewModel: StudioViewModel) {
                     val keySourceLabel = when (geminiKeyState.source) {
                         GeminiKeySource.USER_ENCRYPTED_KEYSTORE ->
                             "Active Key: ${geminiKeyState.maskedKey} (Android Keystore AES-256-GCM)"
-                        GeminiKeySource.BUILD_CONFIG_SECRET ->
-                            "Active Key: ${geminiKeyState.maskedKey} (AI Studio BuildConfig Secret)"
                         GeminiKeySource.NOT_CONFIGURED ->
                             "No Gemini API key configured. Enter your key below to enable translation, transcription, script repair, and quality review."
                     }
@@ -1336,7 +1343,7 @@ fun SettingsScreen(viewModel: StudioViewModel) {
                     Text("On-Device Android Processing Stack", style = MaterialTheme.typography.titleSmall, color = StudioTextPrimary)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "• Voice Activity Detection: Silero VAD v5 (ONNX Runtime)\n• Voice Synthesis: Android System TextToSpeech (Explicit local fallback — no neural voice cloning)\n• Stem Separation: On-Device Bandpass/Residual DSP (non-neural)\n• Speaker Grouping: On-Device Acoustic F0/Spectral Clustering (audio-only)\n• Mixing & Export: MediaCodec / MediaMuxer + WSOLA Time-Stretch",
+                        text = "• Voice Synthesis: VoxCPM2 (2B Native GGUF via llama.cpp-omni, 48 kHz, arm64-v8a, consent-gated cloning)\n• Voice Activity Detection: Silero VAD v5 (ONNX Runtime)\n• Stem Separation: On-Device Bandpass/Residual DSP (non-neural)\n• Speaker Grouping: On-Device Acoustic F0/Spectral Clustering (audio-only)\n• Mixing & Export: MediaCodec / MediaMuxer + Genuine Resampling + WSOLA Time-Stretch",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary
                     )

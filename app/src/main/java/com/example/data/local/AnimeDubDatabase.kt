@@ -23,7 +23,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AgentJobRecordEntity::class,
         ExportRecordEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AnimeDubDatabase : RoomDatabase() {
@@ -102,11 +102,42 @@ abstract class AnimeDubDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Add VoxCPM2 speaker cloning / parameter columns without losing existing speaker profiles
+                addColumnIfMissing(db, "speaker_profiles", "referenceTranscript", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "speaker_profiles", "voxcpmCfgValue", "REAL NOT NULL DEFAULT 2.0")
+                addColumnIfMissing(db, "speaker_profiles", "voxcpmInferenceSteps", "INTEGER NOT NULL DEFAULT 10")
+
+                // Add VoxCPM2 voice generation audit columns while strictly preserving historical ttsEngine rows
+                addColumnIfMissing(db, "voice_generation_records", "cloningUsed", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "voice_generation_records", "generationParamsSummary", "TEXT NOT NULL DEFAULT ''")
+
+                // Migrate legacy TTS defaults on projects and speaker_profiles to VoxCPM2.
+                // Historical voice_generation_records.ttsEngine values are intentionally NEVER rewritten.
+                db.execSQL(
+                    """
+                    UPDATE projects
+                    SET preferredTtsEngine = 'VoxCPM2'
+                    WHERE preferredTtsEngine IN ('F5-Hindi-24KHz', 'Chatterbox-Multilingual-V3', 'Android-Speech-TTS', '')
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    UPDATE speaker_profiles
+                    SET preferredTtsEngine = 'VoxCPM2'
+                    WHERE preferredTtsEngine IN ('F5-Hindi-24KHz', 'Chatterbox-Multilingual-V3', 'Android-Speech-TTS', '')
+                    """.trimIndent()
+                )
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_3_4,
-            MIGRATION_4_5
+            MIGRATION_4_5,
+            MIGRATION_5_6
         )
 
         fun getInstance(context: Context): AnimeDubDatabase {

@@ -16,7 +16,6 @@ import com.example.data.local.TranscriptSegmentEntity
 import com.example.data.local.VoiceGenerationRecordEntity
 import com.example.data.remote.DirectGeminiApiClient
 import com.example.data.remote.GeminiDialogueRewriteResult
-import com.example.engine.AndroidSpeechTtsEngine
 import com.example.engine.AudioDspEngine
 import com.example.engine.FinalVerificationAgent
 import com.example.engine.GeneratedSubtitleBundle
@@ -27,6 +26,7 @@ import com.example.engine.MixedScriptLanguageEngine
 import com.example.engine.SileroVadOnnxEngine
 import com.example.engine.SubtitleGenerator
 import com.example.engine.SynthesizedDialogueResult
+import com.example.engine.VoxCpm2TtsEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -78,7 +78,7 @@ data class StageExecutionResult(
  * - Stage 7: Global Sequential Dialogue Numbering (A-001, B-002, C-003...; never auto-reassigns unidentified speakers)
  * - Stage 8: Context Understanding, Permanent Mixed-Script Translation & Dictionary Enforcement (Direct Gemini API)
  * - Stage 9: Character Voice Reference Setup (strict WAV decode verification per speaker)
- * - Stage 10: Character-Wise Batch Voice Generation (Android System TextToSpeech Explicit Local Fallback + WSOLA)
+ * - Stage 10: Character-Wise Batch Voice Generation (On-Device VoxCPM2 Native GGUF 48 kHz + WSOLA)
  * - Stage 11: Chronological Timeline Reconstruction
  * - Stage 12: Background & Dialogue Multitrack Mixing (Streaming Additive 2-Pass Mixer)
  * - Stage 13: 13-Point Automated Quality Control (strict WAV decoding + genuine overlap/gap audit)
@@ -87,9 +87,9 @@ data class StageExecutionResult(
 class SevenSpecialistAgentsCoordinator(
     private val context: Context,
     private val dao: AnimeDubDao,
-    private val geminiClient: DirectGeminiApiClient
+    private val geminiClient: DirectGeminiApiClient,
+    private val voxCpm2Engine: VoxCpm2TtsEngine
 ) {
-    private val androidTtsEngine = AndroidSpeechTtsEngine(context)
 
     private fun sanitizeGeminiModelName(modelName: String): String {
         return DirectGeminiApiClient.normalizeModelName(modelName)
@@ -225,8 +225,10 @@ class SevenSpecialistAgentsCoordinator(
         episodeId: Long,
         startStage: Int = 2,
         endStage: Int = 13,
-        selectedTtsEngine: String = "Android-Speech-TTS",
+        selectedTtsEngine: String = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
         geminiModelName: String = DirectGeminiApiClient.DEFAULT_MODEL_ID,
+        voxcpmCfgValue: Float = HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
+        voxcpmInferenceSteps: Int = HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS,
         onProgress: suspend (stageNumber: Int, stageTitle: String, detail: String) -> Unit = { _, _, _ -> }
     ): Result<StageExecutionResult> = withContext(Dispatchers.IO) {
         var activeStage = startStage
@@ -310,14 +312,16 @@ class SevenSpecialistAgentsCoordinator(
                         episode = runStage8Agent4GeminiTranslation(episode, geminiModelName = geminiModelName)
                     }
                     9 -> {
-                        onProgress(9, "Stage 9 — Voice Reference Setup", "Decoding & verifying character voice reference clips...")
-                        episode = runStage9VoiceProfileSetup(episode, selectedTtsEngine)
+                        onProgress(9, "Stage 9 — Voice Reference Setup", "Decoding & verifying character voice reference clips for VoxCPM2...")
+                        episode = runStage9VoiceProfileSetup(episode, HinglishTtsNormalizer.VOXCPM2_ENGINE_ID)
                     }
                     10 -> {
-                        onProgress(10, "Stage 10 — Character Batch Voice Gen (Agent 5)", "Synthesizing Hindi/English speech locally via Android System TTS fallback...")
+                        onProgress(10, "Stage 10 — VoxCPM2 Character Batch Voice Gen (Agent 5)", "Synthesizing Hindi-English speech on-device via VoxCPM2 (48 kHz GGUF)...")
                         episode = runStage10Agent5CharacterWiseVoiceGeneration(
                             episode = episode,
-                            selectedTtsEngine = selectedTtsEngine
+                            selectedTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                            voxcpmCfgValue = voxcpmCfgValue,
+                            voxcpmInferenceSteps = voxcpmInferenceSteps
                         )
                     }
                     11 -> {
@@ -1258,7 +1262,7 @@ class SevenSpecialistAgentsCoordinator(
                 ?: false
             val charId = existingProfile?.characterId?.takeIf { it.isNotBlank() }
                 ?: "CHAR-${episode.projectId}-${cluster.label}"
-            val preservedTts = existingProfile?.preferredTtsEngine?.takeIf { it.isNotBlank() } ?: "Android-Speech-TTS"
+            val preservedTts = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
             val continuityTag = if (cluster.matchedSavedProfile != null) " • Matched existing project voice profile" else ""
 
             SpeakerProfileEntity(
@@ -1280,9 +1284,12 @@ class SevenSpecialistAgentsCoordinator(
                 voiceSimilarityScore = avgSim,
                 voiceReferencePath = cluster.representativeSlicePath,
                 voiceReferenceId = "VREF-${episode.projectId}-${cluster.label}",
+                referenceTranscript = existingProfile?.referenceTranscript.orEmpty(),
                 rightsConsentConfirmed = confirmedConsent,
                 useConsentedGenericVoiceFallback = existingProfile?.useConsentedGenericVoiceFallback ?: !confirmedConsent,
                 preferredTtsEngine = preservedTts,
+                voxcpmCfgValue = existingProfile?.voxcpmCfgValue ?: HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
+                voxcpmInferenceSteps = existingProfile?.voxcpmInferenceSteps ?: HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS,
                 dialogueCount = count,
                 voiceConsistencyScore = avgSim,
                 characterId = charId,
@@ -2033,7 +2040,7 @@ class SevenSpecialistAgentsCoordinator(
             sp.copy(
                 voiceReferencePath = verifiedRefPath,
                 voiceReferenceId = "VREF-${episode.projectId}-${sp.speakerLabel}",
-                preferredTtsEngine = sp.preferredTtsEngine.ifBlank { selectedTtsEngine },
+                preferredTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
                 dialogueCount = speakerDialogues.size
             )
         }
@@ -2053,13 +2060,20 @@ class SevenSpecialistAgentsCoordinator(
             episodeId = episode.id,
             agentNumber = 5,
             stageNumber = 9,
-            agentName = "Voice Reference Builder",
+            agentName = "Voice Reference Builder (VoxCPM2)",
             operation = "Verified $readyCount / ${updatedSpeakers.size} speaker reference WAV(s)",
-            modelUsed = "Strict PCM Reference Verifier ($selectedTtsEngine — No Neural Cloning)",
+            modelUsed = "Strict PCM Reference Verifier (VoxCPM2 Consent-Gated)",
             runtimeMode = "ON_DEVICE_ANDROID",
             inputSummary = "${updatedSpeakers.size} speaker profiles",
             outputSummary = if (stageStatus == StageStatus.COMPLETED) {
-                updatedSpeakers.joinToString { "${it.characterName}: ${if (it.rightsConsentConfirmed) "Consent Confirmed" else "Generic TTS Fallback"}" }
+                updatedSpeakers.joinToString {
+                    val mode = if (it.rightsConsentConfirmed) {
+                        if (it.referenceTranscript.isNotBlank()) "Consented Continuation Cloning" else "Consented Controllable Cloning"
+                    } else {
+                        "Standalone VoxCPM2 (Consent Unconfirmed)"
+                    }
+                    "${it.characterName}: $mode"
+                }
             } else {
                 errDetails ?: "Voice reference setup incomplete"
             },
@@ -2090,14 +2104,15 @@ class SevenSpecialistAgentsCoordinator(
     }
 
     /**
-     * Stage 10 — Agent 5 (Voice Generation & Pronunciation — Android-Only Local Fallback):
-     * Executes character-wise batches (All A -> All B -> All C) using genuine on-device
-     * `AndroidSpeechTtsEngine` (Android System TextToSpeech explicit fallback — NO voice cloning).
-     * Never disguises Android TTS as Chatterbox or F5-Hindi; never falls back to fake sine-wave audio.
+     * Stage 10 — Agent 5 (Voice Generation & Pronunciation — Sole Engine: On-Device VoxCPM2):
+     * Executes character-wise batches (All A -> All B -> All C) using native `VoxCpm2TtsEngine`
+     * (48 kHz GGUF via `llama.cpp-omni`). Zero fallback to Android System TTS or any other engine.
      */
     suspend fun runStage10Agent5CharacterWiseVoiceGeneration(
         episode: EpisodeEntity,
-        selectedTtsEngine: String = "Android-Speech-TTS"
+        selectedTtsEngine: String = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+        voxcpmCfgValue: Float = HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
+        voxcpmInferenceSteps: Int = HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS
     ): EpisodeEntity {
         val startedAt = System.currentTimeMillis()
         val epDir = getEpisodeWorkspaceDir(episode.id)
@@ -2118,26 +2133,61 @@ class SevenSpecialistAgentsCoordinator(
                 episodeId = episode.id,
                 agentNumber = 5,
                 stageNumber = 10,
-                agentName = "Agent 5 — Local Voice Generation",
+                agentName = "Agent 5 — VoxCPM2 Voice Generation",
                 operation = "Blocked: no translated dialogue text",
-                modelUsed = "Android System TextToSpeech (Explicit Local Fallback)",
+                modelUsed = HinglishTtsNormalizer.VOXCPM2_MODEL_VERSION,
                 runtimeMode = "ON_DEVICE_ANDROID",
                 inputSummary = "${characterWiseDialogues.size} dialogues (0 translated)",
                 outputSummary = "0 audio files generated",
                 completed = 0,
                 total = characterWiseDialogues.size.coerceAtLeast(1),
-                status = "FAILED",
+                status = StageStatus.FAILED.name,
                 errorDetails = msg,
                 startedAt = startedAt
             )
             throw IllegalStateException(msg)
         }
 
+        // Strict fail-fast gate: verify VoxCPM2 model readiness before iterating lines (zero fallback)
+        val voxReadyError = verifyVoxCpm2ReadyForGeneration()
+        if (voxReadyError != null) {
+            recordAgentJob(
+                episodeId = episode.id,
+                agentNumber = 5,
+                stageNumber = 10,
+                agentName = "Agent 5 — VoxCPM2 Voice Generation",
+                operation = "Blocked: VoxCPM2 not ready",
+                modelUsed = HinglishTtsNormalizer.VOXCPM2_MODEL_VERSION,
+                runtimeMode = "ON_DEVICE_ANDROID",
+                inputSummary = "${readyDialogues.size} translated lines",
+                outputSummary = "0 audio files generated (no fallback TTS exists)",
+                completed = 0,
+                total = characterWiseDialogues.size,
+                status = StageStatus.FAILED.name,
+                errorDetails = voxReadyError,
+                startedAt = startedAt
+            )
+            val failedEp = episode.copy(
+                currentStageNumber = 10,
+                currentStageName = "Stage 10 — Blocked (VoxCPM2 Not Ready)",
+                completedStagesMask = clearStagesFrom(episode.completedStagesMask, 10),
+                pipelineStatus = StageStatus.FAILED.name,
+                lastErrorMessage = voxReadyError,
+                updatedAt = System.currentTimeMillis()
+            )
+            dao.updateEpisode(failedEp)
+            return failedEp
+        }
+
+        val targetSampleRateHz = project?.masterSampleRateHz?.takeIf { it in 8000..96000 }
+            ?: episode.audioSampleRateHz.takeIf { it in 8000..96000 }
+            ?: HinglishTtsNormalizer.VOXCPM2_NATIVE_SAMPLE_RATE_HZ
+
         val distinctSpeakerLabels = readyDialogues.map { it.speakerLabel }.distinct().sorted()
         val batchExecutionSummary = mutableListOf<String>()
         var generatedCount = 0
         var failedCount = 0
-        var lastEngineUsed = "Android-Speech-TTS Generic (No Voice Cloning)"
+        var lastEngineUsed = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
         var lastError: String? = null
 
         for ((batchIdx, speakerLabel) in distinctSpeakerLabels.withIndex()) {
@@ -2167,22 +2217,29 @@ class SevenSpecialistAgentsCoordinator(
                 voiceReferenceId = "VREF-${episode.projectId}-$speakerLabel",
                 rightsConsentConfirmed = false,
                 useConsentedGenericVoiceFallback = true,
-                preferredTtsEngine = "Android-Speech-TTS",
+                preferredTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                voxcpmCfgValue = voxcpmCfgValue,
+                voxcpmInferenceSteps = voxcpmInferenceSteps,
                 characterId = "CHAR-${episode.projectId}-$speakerLabel"
             )
 
             val batchIds = mutableListOf<String>()
             for ((idxInBatch, dlg) in batchDialogues.withIndex()) {
                 val orderInBatch = idxInBatch + 1
-                val synthOutcome = synthesizeSingleLineLocal(
+                val synthOutcome = synthesizeSingleLineWithVoxCpm2(
                     dialogueId = dlg.dialogueId,
                     speakerProfile = speakerProfile,
                     visibleMixedScript = dlg.romanHinglishText,
                     resolvedDictionaries = resolvedDictionaries,
+                    projectId = episode.projectId,
+                    animeSeriesName = project?.animeSeriesName,
                     emotion = dlg.emotion,
+                    speakingStyle = dlg.speakingStyle,
                     targetDurationMs = dlg.originalDurationMs,
                     outputDir = genDir,
-                    sampleRateHz = episode.audioSampleRateHz
+                    sampleRateHz = targetSampleRateHz,
+                    cfgValue = voxcpmCfgValue,
+                    inferenceSteps = voxcpmInferenceSteps
                 )
 
                 // Strictly decode & verify synthesized WAV before marking GENERATED
@@ -2194,7 +2251,7 @@ class SevenSpecialistAgentsCoordinator(
                         throw IllegalStateException("Synthesized WAV contains 0 samples.")
                     }
                     if (strictCheck.rmsDbfs < FinalVerificationAgent.NON_SILENT_RMS_THRESHOLD_DBFS) {
-                        throw IllegalStateException("Synthesized WAV is silent (${strictCheck.rmsDbfs} dBFS). Verify Hindi/English TTS voice data is installed.")
+                        throw IllegalStateException("Synthesized WAV is silent (${strictCheck.rmsDbfs} dBFS). Verify VoxCPM2 weights and input text.")
                     }
                     synthResult to strictCheck
                 }
@@ -2236,19 +2293,21 @@ class SevenSpecialistAgentsCoordinator(
                             visibleRomanHinglish = dlg.romanHinglishText,
                             internalPhoneticText = synthResult.internalNormalizedPhonetic,
                             emotionRequested = dlg.emotion,
-                            emotionControlSupported = false,
+                            emotionControlSupported = synthResult.emotionControlSupported,
                             targetDurationMs = dlg.originalDurationMs,
                             actualDurationMs = strictCheck.durationMs,
                             timeStretchRatio = synthResult.timeStretchRatio,
                             outputFilePath = synthResult.outputFile.absolutePath,
                             sampleRateHz = strictCheck.sampleRateHz,
+                            cloningUsed = synthResult.cloningUsed,
+                            generationParamsSummary = synthResult.generationParamsSummary,
                             status = "SUCCESS"
                         )
                     )
                     batchIds.add(dlg.dialogueId)
                     generatedCount++
                 } else {
-                    val errMsg = verifiedSynth.exceptionOrNull()?.localizedMessage ?: "Android Speech TTS synthesis failed."
+                    val errMsg = verifiedSynth.exceptionOrNull()?.localizedMessage ?: "VoxCPM2 synthesis failed."
                     lastError = errMsg
                     failedCount++
                     dao.updateDialogue(
@@ -2267,8 +2326,8 @@ class SevenSpecialistAgentsCoordinator(
                             speakerLabel = speakerLabel,
                             characterBatchNumber = batchNumber,
                             orderInCharacterBatch = orderInBatch,
-                            ttsEngine = "Android-Speech-TTS",
-                            modelVersion = "FAILED",
+                            ttsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                            modelVersion = HinglishTtsNormalizer.VOXCPM2_MODEL_VERSION,
                             voiceReferenceId = speakerProfile.voiceReferenceId,
                             visibleRomanHinglish = dlg.romanHinglishText,
                             internalPhoneticText = MixedScriptLanguageEngine.buildTtsPronunciationText(dlg.romanHinglishText, resolvedDictionaries),
@@ -2278,7 +2337,9 @@ class SevenSpecialistAgentsCoordinator(
                             actualDurationMs = 0L,
                             timeStretchRatio = 1.0f,
                             outputFilePath = "",
-                            sampleRateHz = episode.audioSampleRateHz,
+                            sampleRateHz = targetSampleRateHz,
+                            cloningUsed = false,
+                            generationParamsSummary = "FAILED: $errMsg",
                             status = "FAILED"
                         )
                     )
@@ -2299,17 +2360,17 @@ class SevenSpecialistAgentsCoordinator(
         }
         val stageErr = when (stageStatus) {
             StageStatus.COMPLETED -> null
-            StageStatus.PARTIAL -> "Partial synthesis: $generatedCount/${characterWiseDialogues.size} generated ($failedCount failed, $untranslatedSkipped untranslated). ${lastError ?: ""}".trim()
-            else -> lastError ?: "Voice synthesis produced 0 valid audio clips. Install Google Speech Services with Hindi (hi-IN) voice data on this Android device."
+            StageStatus.PARTIAL -> "Partial VoxCPM2 synthesis: $generatedCount/${characterWiseDialogues.size} generated ($failedCount failed, $untranslatedSkipped untranslated). ${lastError ?: ""}".trim()
+            else -> lastError ?: "VoxCPM2 produced 0 valid audio clips. Check Model Library and device RAM headroom."
         }
 
         recordAgentJob(
             episodeId = episode.id,
             agentNumber = 5,
             stageNumber = 10,
-            agentName = "Agent 5 — Local Voice Generation",
+            agentName = "Agent 5 — VoxCPM2 Voice Generation",
             operation = "Synthesized $generatedCount / ${characterWiseDialogues.size} line(s) ($failedCount failed)",
-            modelUsed = "$lastEngineUsed + WSOLA Sync",
+            modelUsed = "$lastEngineUsed (48 kHz GGUF) + WSOLA Sync",
             runtimeMode = "ON_DEVICE_ANDROID",
             inputSummary = "${readyDialogues.size} translated lines grouped A → B → C",
             outputSummary = if (batchExecutionSummary.isNotEmpty()) batchExecutionSummary.joinToString(" | ") else (stageErr ?: "0 generated"),
@@ -2323,9 +2384,9 @@ class SevenSpecialistAgentsCoordinator(
         val updated = episode.copy(
             currentStageNumber = 10,
             currentStageName = when (stageStatus) {
-                StageStatus.COMPLETED -> "Stage 10 — $generatedCount Lines Synthesized (Android TTS)"
+                StageStatus.COMPLETED -> "Stage 10 — $generatedCount Lines Synthesized (VoxCPM2)"
                 StageStatus.PARTIAL -> "Stage 10 — Partial ($generatedCount OK, $failedCount Failed)"
-                else -> "Stage 10 — Voice Synthesis Failed"
+                else -> "Stage 10 — VoxCPM2 Voice Synthesis Failed"
             },
             completedStagesMask = if (stageStatus == StageStatus.COMPLETED) {
                 invalidateDownstreamStages(episode.completedStagesMask, 10)
@@ -2340,36 +2401,58 @@ class SevenSpecialistAgentsCoordinator(
     }
 
     /**
-     * Local Speech Synthesis Dispatcher (Android System TextToSpeech Explicit Fallback + WSOLA Sync).
-     * Never mutates visible Mixed-Script display text; feeds separate dictionary-guided pronunciation text to TTS.
+     * Checks that VoxCPM2 is genuinely installed, verified, and ABI-compatible before starting synthesis.
+     * Returns null if ready, or a clear user-facing error message if blocked. Never falls back.
      */
-    private suspend fun synthesizeSingleLineLocal(
+    private suspend fun verifyVoxCpm2ReadyForGeneration(): String? {
+        if (!com.example.engine.VoxCpm2NativeBridge.isArm64V8aDevice()) {
+            return "VoxCPM2 requires an arm64-v8a Android device (detected ABI: ${com.example.engine.VoxCpm2NativeBridge.deviceAbiSummary()}). No fallback TTS engine exists."
+        }
+        val manifest = dao.getModelById(com.example.engine.VerifiedModelCatalog.VOXCPM2_MODEL_ID)
+        if (!voxCpm2Engine.areModelFilesPresentAndSized()) {
+            return "VoxCPM2 model weights (2.83 GB) are not downloaded. Open Model Library, download both VoxCPM2 GGUF files, and wait for verification before generating voices."
+        }
+        if (manifest != null && manifest.downloadState != com.example.engine.VerifiedModelCatalog.STATE_READY) {
+            return "VoxCPM2 is currently '${manifest.downloadState}' (${manifest.statusNote}). Open Model Library and verify VoxCPM2 before generating voices."
+        }
+        return null
+    }
+
+    /**
+     * Sole On-Device Voice Synthesis Dispatcher (VoxCPM2 Native GGUF + Genuine Resampling + WSOLA Sync).
+     * Never mutates visible Mixed-Script display text; feeds separate dictionary-guided pronunciation text to VoxCPM2.
+     */
+    private suspend fun synthesizeSingleLineWithVoxCpm2(
         dialogueId: String,
         speakerProfile: SpeakerProfileEntity,
         visibleMixedScript: String,
         resolvedDictionaries: List<DictionaryEntryEntity>,
+        projectId: Long?,
+        animeSeriesName: String?,
         emotion: String,
+        speakingStyle: String,
         targetDurationMs: Long,
         outputDir: File,
-        sampleRateHz: Int
+        sampleRateHz: Int,
+        cfgValue: Float,
+        inferenceSteps: Int
     ): Result<SynthesizedDialogueResult> {
-        val speakableText = MixedScriptLanguageEngine.buildTtsPronunciationText(visibleMixedScript, resolvedDictionaries)
-        val androidRes = androidTtsEngine.synthesizeSpokenDialogueToWav(
+        val outputFile = File(outputDir, "dlg_${dialogueId.lowercase().replace('-', '_')}.wav")
+        return voxCpm2Engine.synthesizeDialogueToWav(
             dialogueId = dialogueId,
-            textToSpeak = speakableText,
             displayMixedScriptText = visibleMixedScript,
+            dictionaries = resolvedDictionaries,
+            projectId = projectId,
+            animeSeriesName = animeSeriesName,
             speakerProfile = speakerProfile,
             emotion = emotion,
+            speakingStyle = speakingStyle,
             targetDurationMs = targetDurationMs,
-            outputDir = outputDir,
-            targetSampleRateHz = sampleRateHz
+            targetSampleRateHz = sampleRateHz,
+            outputFile = outputFile,
+            cfgValue = cfgValue,
+            inferenceSteps = inferenceSteps
         )
-        return androidRes.map { res ->
-            res.copy(
-                visibleRomanHinglish = visibleMixedScript,
-                internalNormalizedPhonetic = speakableText
-            )
-        }
     }
 
     /**
@@ -2798,8 +2881,8 @@ class SevenSpecialistAgentsCoordinator(
                 summaryMessage = when {
                     speakers.isEmpty() -> "Blocked: No speakers identified yet."
                     wrongVoiceRef.isNotEmpty() -> "${wrongVoiceRef.size} line(s) reference a mismatched speaker ID."
-                    unconsentedSpeakers.isNotEmpty() -> "${unconsentedSpeakers.size} speaker(s) using authorized generic Android TTS fallback (source consent unconfirmed)."
-                    else -> "All ${speakers.size} speaker(s) matched to verified voice references."
+                    unconsentedSpeakers.isNotEmpty() -> "${unconsentedSpeakers.size} speaker(s) using standalone VoxCPM2 voice (reference cloning consent unconfirmed)."
+                    else -> "All ${speakers.size} speaker(s) matched to verified voice references with cloning consent confirmed."
                 },
                 affectedDialogueIds = wrongVoiceRef.joinToString { it.dialogueId },
                 remediationTargetScreen = "SPEAKERS"
@@ -3336,13 +3419,15 @@ class SevenSpecialistAgentsCoordinator(
     }
 
     /**
-     * Dependency-Aware Single Dialogue Regeneration & Failure Retry (Android-Only Local TTS).
+     * Dependency-Aware Single Dialogue Regeneration & Failure Retry (Sole Engine: VoxCPM2).
      */
     suspend fun regenerateSingleDialogueOnly(
         dialogueId: Long,
         newRomanHinglishText: String? = null,
         newEmotion: String? = null,
-        selectedTtsEngine: String = "Android-Speech-TTS"
+        selectedTtsEngine: String = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+        voxcpmCfgValue: Float = HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
+        voxcpmInferenceSteps: Int = HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS
     ): Result<DialogueSegmentEntity> = withContext(Dispatchers.IO) {
         val dlg = dao.getDialogueById(dialogueId)
             ?: return@withContext Result.failure(IllegalArgumentException("Dialogue not found."))
@@ -3360,6 +3445,12 @@ class SevenSpecialistAgentsCoordinator(
         if (updatedDisplayText.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Enter Mixed-Script Hindi-English text before synthesizing voice audio."))
         }
+
+        val voxReadyError = verifyVoxCpm2ReadyForGeneration()
+        if (voxReadyError != null) {
+            return@withContext Result.failure(IllegalStateException(voxReadyError))
+        }
+
         val scriptValidation = MixedScriptLanguageEngine.validateMixedScript(updatedDisplayText)
         val updatedEmotion = newEmotion?.trim()?.takeIf { it.isNotBlank() } ?: dlg.emotion
         val cleanSpeaker = dlg.speakerLabel.ifBlank { "UNIDENTIFIED" }
@@ -3384,26 +3475,37 @@ class SevenSpecialistAgentsCoordinator(
             voiceReferenceId = if (cleanSpeaker == "UNIDENTIFIED") "" else "VREF-${episode.projectId}-$cleanSpeaker",
             rightsConsentConfirmed = false,
             useConsentedGenericVoiceFallback = true,
-            preferredTtsEngine = "Android-Speech-TTS",
+            preferredTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+            voxcpmCfgValue = voxcpmCfgValue,
+            voxcpmInferenceSteps = voxcpmInferenceSteps,
             characterId = if (cleanSpeaker == "UNIDENTIFIED") "" else "CHAR-${episode.projectId}-$cleanSpeaker"
         )
+
+        val targetSampleRateHz = project?.masterSampleRateHz?.takeIf { it in 8000..96000 }
+            ?: episode.audioSampleRateHz.takeIf { it in 8000..96000 }
+            ?: HinglishTtsNormalizer.VOXCPM2_NATIVE_SAMPLE_RATE_HZ
 
         val epDir = getEpisodeWorkspaceDir(episode.id)
         val genDir = File(epDir, "generated_dialogues").apply { mkdirs() }
 
-        val synthOutcome = synthesizeSingleLineLocal(
+        val synthOutcome = synthesizeSingleLineWithVoxCpm2(
             dialogueId = dlg.dialogueId,
             speakerProfile = speakerProfile,
             visibleMixedScript = updatedDisplayText,
             resolvedDictionaries = resolvedDictionaries,
+            projectId = episode.projectId,
+            animeSeriesName = project?.animeSeriesName,
             emotion = updatedEmotion,
+            speakingStyle = dlg.speakingStyle,
             targetDurationMs = dlg.originalDurationMs,
             outputDir = genDir,
-            sampleRateHz = episode.audioSampleRateHz
+            sampleRateHz = targetSampleRateHz,
+            cfgValue = voxcpmCfgValue,
+            inferenceSteps = voxcpmInferenceSteps
         )
 
         if (synthOutcome.isFailure) {
-            val errMsg = synthOutcome.exceptionOrNull()?.localizedMessage ?: "Android Speech TTS synthesis failed."
+            val errMsg = synthOutcome.exceptionOrNull()?.localizedMessage ?: "VoxCPM2 synthesis failed."
             dao.updateDialogue(
                 dlg.copy(
                     romanHinglishText = updatedDisplayText,
@@ -3411,6 +3513,30 @@ class SevenSpecialistAgentsCoordinator(
                     emotion = updatedEmotion,
                     generationStatus = "FAILED",
                     errorNote = errMsg
+                )
+            )
+            dao.insertVoiceGenerationRecord(
+                VoiceGenerationRecordEntity(
+                    episodeId = episode.id,
+                    dialogueId = dlg.dialogueId,
+                    speakerLabel = dlg.speakerLabel,
+                    characterBatchNumber = dlg.characterBatchNumber,
+                    orderInCharacterBatch = dlg.orderInCharacterBatch,
+                    ttsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                    modelVersion = HinglishTtsNormalizer.VOXCPM2_MODEL_VERSION,
+                    voiceReferenceId = speakerProfile.voiceReferenceId,
+                    visibleRomanHinglish = updatedDisplayText,
+                    internalPhoneticText = MixedScriptLanguageEngine.buildTtsPronunciationText(updatedDisplayText, resolvedDictionaries),
+                    emotionRequested = updatedEmotion,
+                    emotionControlSupported = false,
+                    targetDurationMs = dlg.originalDurationMs,
+                    actualDurationMs = 0L,
+                    timeStretchRatio = 1.0f,
+                    outputFilePath = "",
+                    sampleRateHz = targetSampleRateHz,
+                    cloningUsed = false,
+                    generationParamsSummary = "FAILED: $errMsg",
+                    status = "FAILED"
                 )
             )
             return@withContext Result.failure(IllegalStateException(errMsg, synthOutcome.exceptionOrNull()))
@@ -3450,12 +3576,14 @@ class SevenSpecialistAgentsCoordinator(
                 visibleRomanHinglish = updatedDisplayText,
                 internalPhoneticText = synthResult.internalNormalizedPhonetic,
                 emotionRequested = updatedEmotion,
-                emotionControlSupported = false,
+                emotionControlSupported = synthResult.emotionControlSupported,
                 targetDurationMs = dlg.originalDurationMs,
                 actualDurationMs = synthResult.actualDurationMs,
                 timeStretchRatio = synthResult.timeStretchRatio,
                 outputFilePath = synthResult.outputFile.absolutePath,
-                sampleRateHz = episode.audioSampleRateHz,
+                sampleRateHz = synthResult.sampleRateHz,
+                cloningUsed = synthResult.cloningUsed,
+                generationParamsSummary = synthResult.generationParamsSummary,
                 status = "RETRIED"
             )
         )
@@ -3477,7 +3605,9 @@ class SevenSpecialistAgentsCoordinator(
         newRomanHinglishTerm: String,
         pronunciationGuidance: String,
         scope: String,
-        selectedTtsEngine: String = "Android-Speech-TTS"
+        selectedTtsEngine: String = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+        voxcpmCfgValue: Float = HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
+        voxcpmInferenceSteps: Int = HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS
     ): Int = withContext(Dispatchers.IO) {
         val episode = dao.getEpisodeById(episodeId) ?: return@withContext 0
         val project = dao.getProjectById(episode.projectId)
@@ -3559,7 +3689,9 @@ class SevenSpecialistAgentsCoordinator(
             regenerateSingleDialogueOnly(
                 dialogueId = dlg.id,
                 newRomanHinglishText = updatedText,
-                selectedTtsEngine = selectedTtsEngine
+                selectedTtsEngine = selectedTtsEngine,
+                voxcpmCfgValue = voxcpmCfgValue,
+                voxcpmInferenceSteps = voxcpmInferenceSteps
             )
             affectedCount++
         }

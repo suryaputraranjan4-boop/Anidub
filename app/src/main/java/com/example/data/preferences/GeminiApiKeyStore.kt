@@ -4,7 +4,6 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import com.example.BuildConfig
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -14,7 +13,6 @@ import javax.crypto.spec.GCMParameterSpec
 
 enum class GeminiKeySource {
     USER_ENCRYPTED_KEYSTORE,
-    BUILD_CONFIG_SECRET,
     NOT_CONFIGURED
 }
 
@@ -23,19 +21,18 @@ data class GeminiApiKeyState(
     val source: GeminiKeySource = GeminiKeySource.NOT_CONFIGURED,
     val maskedKey: String = "",
     val hasUserStoredKey: Boolean = false,
-    val hasBuildConfigFallback: Boolean = false,
     val storageStatusNote: String = "No Gemini API key configured.",
     val keystoreError: String? = null
 )
 
 /**
  * Stores the user's Gemini API key encrypted at rest using Android Keystore (AES-256-GCM)
- * backed by app-private SharedPreferences. Never logs or prints the raw API key.
+ * backed by app-private SharedPreferences (excluded from Auto Backup & Device Transfer).
  *
- * Precedence:
- * 1. User-supplied API key stored encrypted in Android Keystore.
- * 2. Optional build-time BuildConfig.GEMINI_API_KEY (injected via AI Studio Secrets / .env) if non-placeholder.
- * 3. NOT_CONFIGURED (triggers explicit error instead of silent fallback or fake response).
+ * Security policy:
+ * - Strictly user-provided API key workflow only; never embeds or falls back to a build-time
+ *   API key compiled into the APK.
+ * - Never logs, prints, or exports the raw API key.
  */
 class GeminiApiKeyStore(context: Context) {
 
@@ -103,41 +100,28 @@ class GeminiApiKeyStore(context: Context) {
     }
 
     fun getEffectiveApiKey(): String {
-        val userKey = readDecryptedUserKey()
-        if (!userKey.isNullOrBlank()) return userKey
-        return readBuildConfigKey().orEmpty()
+        return readDecryptedUserKey().orEmpty()
     }
 
     fun hasConfiguredKey(): Boolean = getEffectiveApiKey().isNotBlank()
 
     fun getCurrentState(): GeminiApiKeyState {
         val userKey = readDecryptedUserKey()
-        val buildKey = readBuildConfigKey()
-        return when {
-            !userKey.isNullOrBlank() -> GeminiApiKeyState(
+        return if (!userKey.isNullOrBlank()) {
+            GeminiApiKeyState(
                 isConfigured = true,
                 source = GeminiKeySource.USER_ENCRYPTED_KEYSTORE,
                 maskedKey = maskApiKey(userKey),
                 hasUserStoredKey = true,
-                hasBuildConfigFallback = !buildKey.isNullOrBlank(),
                 storageStatusNote = "Stored encrypted locally via Android Keystore (AES-256-GCM).",
                 keystoreError = null
             )
-            !buildKey.isNullOrBlank() -> GeminiApiKeyState(
-                isConfigured = true,
-                source = GeminiKeySource.BUILD_CONFIG_SECRET,
-                maskedKey = maskApiKey(buildKey),
-                hasUserStoredKey = false,
-                hasBuildConfigFallback = true,
-                storageStatusNote = "Using build-configured GEMINI_API_KEY secret. You can override it with your own key below.",
-                keystoreError = lastKeystoreError
-            )
-            else -> GeminiApiKeyState(
+        } else {
+            GeminiApiKeyState(
                 isConfigured = false,
                 source = GeminiKeySource.NOT_CONFIGURED,
                 maskedKey = "",
                 hasUserStoredKey = false,
-                hasBuildConfigFallback = false,
                 storageStatusNote = lastKeystoreError
                     ?: "No Gemini API key configured. Enter your Google AI Studio API key in Settings to enable Gemini translation, transcription, and review.",
                 keystoreError = lastKeystoreError
@@ -167,17 +151,6 @@ class GeminiApiKeyStore(context: Context) {
             lastKeystoreError = "Saved API key could not be decrypted by Android Keystore (${e.javaClass.simpleName}). Please re-enter your key."
             null
         }
-    }
-
-    private fun readBuildConfigKey(): String? {
-        val raw = BuildConfig.GEMINI_API_KEY.trim()
-        if (raw.isEmpty() ||
-            raw.equals(PLACEHOLDER_KEY, ignoreCase = true) ||
-            raw.equals("null", ignoreCase = true)
-        ) {
-            return null
-        }
-        return raw
     }
 
     private fun getExistingSecretKey(): SecretKey? {

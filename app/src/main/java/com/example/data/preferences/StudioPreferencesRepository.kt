@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.remote.DirectGeminiApiClient
+import com.example.engine.HinglishTtsNormalizer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -16,7 +18,7 @@ private val Context.studioDataStore by preferencesDataStore(name = "anime_dub_st
 
 /**
  * Android-only studio configuration (Direct Gemini API + On-Device Android processing).
- * External Python/GPU worker settings have been removed completely.
+ * VoxCPM2 (native llama.cpp-omni GGUF) is the sole voice-generation engine.
  */
 data class StudioConfig(
     val onboardingCompleted: Boolean = false,
@@ -24,7 +26,9 @@ data class StudioConfig(
     val activeEpisodeId: Long = 1L,
     val geminiModelName: String = DirectGeminiApiClient.DEFAULT_MODEL_ID,
     val selectedAsrVariant: String = "Silero VAD ONNX + Direct Gemini Audio",
-    val selectedTtsEngine: String = "Android-Speech-TTS",
+    val selectedTtsEngine: String = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+    val voxcpmCfgValue: Float = 2.0f,
+    val voxcpmInferenceSteps: Int = 10,
     val selectedSeparationModel: String = "On-Device Bandpass/Residual DSP",
     val defaultExportResolution: String = "Source Passthrough",
     val defaultVideoBitrateKbps: Int = 0,
@@ -42,6 +46,8 @@ class StudioPreferencesRepository(private val context: Context) {
         val GEMINI_MODEL_NAME = stringPreferencesKey("gemini_model_name")
         val SELECTED_ASR = stringPreferencesKey("selected_asr")
         val SELECTED_TTS = stringPreferencesKey("selected_tts")
+        val VOXCPM_CFG = floatPreferencesKey("voxcpm_cfg_value")
+        val VOXCPM_STEPS = intPreferencesKey("voxcpm_inference_steps")
         val SELECTED_SEP = stringPreferencesKey("selected_sep")
         val EXPORT_RES = stringPreferencesKey("export_res")
         val VIDEO_BITRATE = intPreferencesKey("video_bitrate")
@@ -52,12 +58,8 @@ class StudioPreferencesRepository(private val context: Context) {
 
     val configFlow: Flow<StudioConfig> = context.studioDataStore.data.map { prefs: Preferences ->
         val storedModel = DirectGeminiApiClient.normalizeModelName(prefs[Keys.GEMINI_MODEL_NAME])
-        val storedTts = prefs[Keys.SELECTED_TTS].orEmpty()
-        val effectiveTts = if (storedTts.isBlank() || storedTts == "F5-Hindi-24KHz" || storedTts == "Chatterbox-Multilingual-V3") {
-            "Android-Speech-TTS"
-        } else {
-            storedTts
-        }
+        // Migrate any legacy or blank TTS engine preference strictly to VoxCPM2 (sole voice engine).
+        val effectiveTts = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
         val storedSep = prefs[Keys.SELECTED_SEP].orEmpty()
         val effectiveSep = if (storedSep.isBlank() || storedSep == "HTDemucs") {
             "On-Device Bandpass/Residual DSP"
@@ -78,6 +80,8 @@ class StudioPreferencesRepository(private val context: Context) {
             geminiModelName = storedModel,
             selectedAsrVariant = effectiveAsr,
             selectedTtsEngine = effectiveTts,
+            voxcpmCfgValue = (prefs[Keys.VOXCPM_CFG] ?: 2.0f).coerceIn(1.0f, 5.0f),
+            voxcpmInferenceSteps = (prefs[Keys.VOXCPM_STEPS] ?: 10).coerceIn(4, 20),
             selectedSeparationModel = effectiveSep,
             defaultExportResolution = prefs[Keys.EXPORT_RES] ?: "Source Passthrough",
             defaultVideoBitrateKbps = prefs[Keys.VIDEO_BITRATE] ?: 0,
@@ -105,15 +109,11 @@ class StudioPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun updateModelSelections(
-        asrVariant: String,
-        ttsEngine: String,
-        separationModel: String
-    ) {
+    suspend fun updateVoxCpm2GenerationParams(cfgValue: Float, inferenceSteps: Int) {
         context.studioDataStore.edit {
-            it[Keys.SELECTED_ASR] = asrVariant
-            it[Keys.SELECTED_TTS] = ttsEngine
-            it[Keys.SELECTED_SEP] = separationModel
+            it[Keys.SELECTED_TTS] = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
+            it[Keys.VOXCPM_CFG] = cfgValue.coerceIn(1.0f, 5.0f)
+            it[Keys.VOXCPM_STEPS] = inferenceSteps.coerceIn(4, 20)
         }
     }
 

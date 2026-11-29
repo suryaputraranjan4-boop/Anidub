@@ -936,7 +936,7 @@ fun GuidedProjectImportScreen(viewModel: StudioViewModel) {
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Uses Android System TextToSpeech locally (generic voice, no voice cloning). Desktop PyTorch models like Chatterbox & F5-Hindi are unsupported on Android.",
+                                text = "Uses VoxCPM2 (2B Native GGUF, 48 kHz) on-device as the sole voice-generation engine. Download & verify VoxCPM2 in Model Library before running Stage 10.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = StudioTextMuted
                             )

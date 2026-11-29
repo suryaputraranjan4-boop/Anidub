@@ -40,6 +40,9 @@ import com.example.engine.MediaExtractionResult
 import com.example.engine.MixedScriptLanguageEngine
 import com.example.engine.ModelDownloadManager
 import com.example.engine.StudioAudioPlayer
+import com.example.engine.VerifiedModelCatalog
+import com.example.engine.VoxCpm2RuntimeUiState
+import com.example.engine.VoxCpm2TtsEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -118,8 +121,8 @@ data class GuidedImportState(
     val existingProjectId: Long? = null,
     val projectTitle: String = "",
     val animeSeriesName: String = "",
-    val sampleRateHz: Int = 24000,
-    val preferredTtsEngine: String = "Android-Speech-TTS",
+    val sampleRateHz: Int = HinglishTtsNormalizer.VOXCPM2_NATIVE_SAMPLE_RATE_HZ,
+    val preferredTtsEngine: String = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
     val episodeNumber: Int = 1,
     val episodeTitle: String = "",
     val mediaStatus: MediaInspectionStatus = MediaInspectionStatus.IDLE,
@@ -149,9 +152,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val prefsRepo = StudioPreferencesRepository(application)
     val geminiKeyStore = GeminiApiKeyStore(application)
     val geminiClient = DirectGeminiApiClient(geminiKeyStore)
-    val modelDownloadManager = ModelDownloadManager(application, dao)
-    val coordinator = SevenSpecialistAgentsCoordinator(application, dao, geminiClient)
+    val voxCpm2Engine = VoxCpm2TtsEngine(application)
+    val modelDownloadManager = ModelDownloadManager(application, dao, voxCpm2Engine)
+    val coordinator = SevenSpecialistAgentsCoordinator(application, dao, geminiClient, voxCpm2Engine)
     val audioPlayer = StudioAudioPlayer(viewModelScope)
+
+    val voxCpm2State: StateFlow<VoxCpm2RuntimeUiState> = voxCpm2Engine.uiState
 
     // 5-Tab Primary Navigation + Contextual Production Section + Focused Overlays
     private val _activeTab = MutableStateFlow(MainTab.HOME)
@@ -163,7 +169,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _activeOverlay = MutableStateFlow(StudioOverlay.NONE)
     val activeOverlay: StateFlow<StudioOverlay> = _activeOverlay.asStateFlow()
 
-    private val _selectedModelId = MutableStateFlow("silero_vad_onnx")
+    private val _selectedModelId = MutableStateFlow(VerifiedModelCatalog.VOXCPM2_MODEL_ID)
     val selectedModelId: StateFlow<String> = _selectedModelId.asStateFlow()
 
     private val _selectedDialogueId = MutableStateFlow<Long?>(null)
@@ -773,21 +779,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val cfg = studioConfig.value
-        val ttsEngine = cfg.selectedTtsEngine
+        val ttsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
         val geminiModel = cfg.geminiModelName
         activePipelineJob = viewModelScope.launch {
             _pipelineBanner.value = PipelineBannerState(
                 isRunning = true,
                 activeStageNumber = startStage,
                 activeStageTitle = "Starting Stage $startStage…",
-                activeDetail = "Initializing Android-local + Direct Gemini API pipeline…"
+                activeDetail = "Initializing Android-local (VoxCPM2) + Direct Gemini API pipeline…"
             )
             val result = coordinator.executePipelineFromStage(
                 episodeId = epId,
                 startStage = startStage,
                 endStage = endStage,
                 selectedTtsEngine = ttsEngine,
-                geminiModelName = geminiModel
+                geminiModelName = geminiModel,
+                voxcpmCfgValue = cfg.voxcpmCfgValue,
+                voxcpmInferenceSteps = cfg.voxcpmInferenceSteps
             ) { stageNum, stageTitle, detail ->
                 _pipelineBanner.value = PipelineBannerState(
                     isRunning = true,
@@ -841,6 +849,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelPipeline() {
+        voxCpm2Engine.cancelActiveGeneration()
         val job = activePipelineJob
         if (job != null && job.isActive) {
             job.cancel()
@@ -1099,20 +1108,57 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun renameSpeakerCharacter(speaker: SpeakerProfileEntity, newCharacterName: String, consentConfirmed: Boolean) {
+    fun renameSpeakerCharacter(
+        speaker: SpeakerProfileEntity,
+        newCharacterName: String,
+        consentConfirmed: Boolean,
+        referenceTranscript: String = speaker.referenceTranscript
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             val cleanName = newCharacterName.trim().ifBlank { "Speaker ${speaker.speakerLabel}" }
             dao.updateSpeakerProfile(
                 speaker.copy(
                     characterName = cleanName,
+                    referenceTranscript = referenceTranscript.trim(),
                     rightsConsentConfirmed = consentConfirmed,
-                    useConsentedGenericVoiceFallback = !consentConfirmed
+                    useConsentedGenericVoiceFallback = !consentConfirmed,
+                    preferredTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
                 )
             )
             val tracks = dao.getTimelineTracksOnce(speaker.episodeId)
             tracks.find { it.speakerLabel == speaker.speakerLabel }?.let { track ->
                 dao.updateTimelineTrack(track.copy(trackTitle = "${speaker.speakerLabel} • $cleanName"))
             }
+        }
+    }
+
+    fun updateVoxCpm2Params(cfgValue: Float, inferenceSteps: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.updateVoxCpm2GenerationParams(cfgValue, inferenceSteps)
+        }
+    }
+
+    fun unloadVoxCpm2Runtime(reason: String = "Manual unload") {
+        viewModelScope.launch {
+            voxCpm2Engine.unloadModel(reason)
+            _pipelineBanner.value = PipelineBannerState(
+                isRunning = false,
+                statusBannerMessage = "VoxCPM2 native memory released ($reason)."
+            )
+        }
+    }
+
+    fun onAppBackgrounded() {
+        if (activePipelineJob?.isActive != true) {
+            viewModelScope.launch {
+                voxCpm2Engine.unloadModel("App backgrounded")
+            }
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            voxCpm2Engine.requestEmergencyUnloadSync("System memory trim ($level)")
         }
     }
 
@@ -1131,7 +1177,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val cfg = studioConfig.value
                 coordinator.regenerateSingleDialogueOnly(
                     dialogueId = updated.id,
-                    selectedTtsEngine = cfg.selectedTtsEngine
+                    selectedTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                    voxcpmCfgValue = cfg.voxcpmCfgValue,
+                    voxcpmInferenceSteps = cfg.voxcpmInferenceSteps
                 )
             }
         }
@@ -1147,14 +1195,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _pipelineBanner.value = PipelineBannerState(
                 isRunning = true,
                 activeStageNumber = 10,
-                activeStageTitle = "Synthesizing Dialogue Line (Local Android TTS)",
-                activeDetail = "Generating spoken Hindi/English clip & refreshing mix…"
+                activeStageTitle = "Synthesizing Dialogue Line (VoxCPM2 48 kHz)",
+                activeDetail = "Running native VoxCPM2 GGUF synthesis & refreshing multitrack mix…"
             )
             val res = coordinator.regenerateSingleDialogueOnly(
                 dialogueId = dialogueId,
                 newRomanHinglishText = newRomanHinglish,
                 newEmotion = newEmotion,
-                selectedTtsEngine = cfg.selectedTtsEngine
+                selectedTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                voxcpmCfgValue = cfg.voxcpmCfgValue,
+                voxcpmInferenceSteps = cfg.voxcpmInferenceSteps
             )
             _pipelineBanner.value = res.fold(
                 onSuccess = { dlg ->
@@ -1166,7 +1216,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 onFailure = { err ->
                     PipelineBannerState(
                         isRunning = false,
-                        statusBannerMessage = err.localizedMessage ?: "Synthesis failed.",
+                        statusBannerMessage = err.localizedMessage ?: "VoxCPM2 synthesis failed.",
                         isError = true
                     )
                 }
@@ -1190,7 +1240,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isRunning = true,
                 activeStageNumber = 8,
                 activeStageTitle = "Applying Dictionary Rule ($scope)",
-                activeDetail = "Updating affected dialogues…"
+                activeDetail = "Updating affected dialogues & re-synthesizing via VoxCPM2…"
             )
             val count = coordinator.applyScopedDictionaryReplacement(
                 episodeId = epId,
@@ -1200,7 +1250,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 newRomanHinglishTerm = newRomanHinglishTerm,
                 pronunciationGuidance = pronunciationGuidance,
                 scope = scope,
-                selectedTtsEngine = cfg.selectedTtsEngine
+                selectedTtsEngine = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID,
+                voxcpmCfgValue = cfg.voxcpmCfgValue,
+                voxcpmInferenceSteps = cfg.voxcpmInferenceSteps
             )
             _pipelineBanner.value = PipelineBannerState(
                 isRunning = false,
@@ -1608,11 +1660,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
             _pipelineBanner.value = PipelineBannerState(
                 isRunning = false,
-                statusBannerMessage = if (newState.isConfigured) {
-                    "Removed custom key; falling back to build-configured GEMINI_API_KEY (unverified)."
-                } else {
-                    "Gemini API key removed from Android Keystore."
-                }
+                statusBannerMessage = "Gemini API key removed from Android Keystore."
             )
         }
     }
@@ -1704,5 +1752,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         audioPlayer.stop()
+        voxCpm2Engine.requestEmergencyUnloadSync("ViewModel cleared")
     }
 }

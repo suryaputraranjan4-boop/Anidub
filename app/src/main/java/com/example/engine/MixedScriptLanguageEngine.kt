@@ -369,7 +369,7 @@ INCORRECT EXAMPLES (STRICTLY FORBIDDEN):
      * - Applies `Project > Anime > Global` dictionary `pronunciationGuidance` overrides using
      *   longest-phrase boundary-aware matching across mixed-script, Hindi, English, and Roman keys.
      * - Strips bracketed internal annotation markers (e.g., `[EN:...]`) so clean natural speech text
-     *   reaches Android Speech TTS (`hi-IN`) and Remote `F5-Hindi-24KHz`.
+     *   reaches on-device VoxCPM2 (`48 kHz` neural TTS).
      */
     fun buildTtsPronunciationText(
         mixedScriptDisplayText: String,

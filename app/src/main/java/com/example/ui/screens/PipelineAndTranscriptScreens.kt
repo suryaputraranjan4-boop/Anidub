@@ -205,7 +205,7 @@ private val FOURTEEN_STAGES = listOf(
     PipelineStageSpec(7, "Global Sequential ID Numbering", "Coordinator", ProductionSection.TRANSCRIPT),
     PipelineStageSpec(8, "Mixed-Script Hindi-English Translation", "Agent 4 • Direct Gemini API", ProductionSection.TRANSLATION),
     PipelineStageSpec(9, "Voice Reference Preparation", "Agent 5 • Reference Setup", ProductionSection.SPEAKERS),
-    PipelineStageSpec(10, "Character-Wise Batch Voice Gen", "Agent 5 • Batch TTS", ProductionSection.VOICE_GEN),
+    PipelineStageSpec(10, "Character-Wise Batch Voice Gen", "Agent 5 • VoxCPM2 Batch TTS", ProductionSection.VOICE_GEN),
     PipelineStageSpec(11, "Chronological Timeline Restore", "Agent 7 • Timeline", null),
     PipelineStageSpec(12, "Multitrack Stem Mixing", "Agent 7 • Mixer", ProductionSection.AUDIO_STEMS),
     PipelineStageSpec(13, "13-Point Quality Control", "Agent 7 • QC Audit", ProductionSection.QC_EXPORT),

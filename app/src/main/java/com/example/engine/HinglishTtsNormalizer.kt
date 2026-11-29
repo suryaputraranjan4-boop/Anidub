@@ -26,78 +26,67 @@ data class TtsEngineDescriptor(
 data class SynthesizedDialogueResult(
     val outputFile: File,
     val visibleRomanHinglish: String, // Canonical Mixed-Script Devanagari + English display text (never overwritten by TTS phonetic form)
-    val internalNormalizedPhonetic: String, // Actual pronunciation string delivered to the TTS engine
+    val internalNormalizedPhonetic: String, // Actual pronunciation string delivered to VoxCPM2
     val actualDurationMs: Long,
     val timeStretchRatio: Float,
     val peakDbfs: Float,
     val engineUsed: String,
     val modelVersion: String,
+    val sampleRateHz: Int = HinglishTtsNormalizer.VOXCPM2_NATIVE_SAMPLE_RATE_HZ,
+    val cloningUsed: Boolean = false,
+    val emotionControlSupported: Boolean = false,
+    val generationParamsSummary: String = "",
     val syncStatus: String = "ALIGNED"
 )
 
 /**
- * Honest Pronunciation & TTS Normalization Engine (Android-Only Architecture).
+ * VoxCPM2 Pronunciation, Style Prefix & Sole TTS Engine Registry.
  *
  * Strictly separates:
  * - Canonical display & subtitle text (Permanent Mixed-Script: Devanagari Hindi + English)
- * - Internal TTS pronunciation text (Dictionary pronunciation guidance applied with
- *   deterministic Project > Anime > Global precedence and longest-phrase boundary matching)
+ * - Internal pronunciation text delivered to VoxCPM2 (dictionary pronunciation guidance applied
+ *   with deterministic Project > Anime > Global precedence and longest-phrase boundary matching,
+ *   plus optional parenthesized natural-language style/emotion prefix supported natively by VoxCPM2).
  *
- * Strict Honesty Rules:
- * - Only `Android-Speech-TTS` is locally runnable on Android (explicit generic system TTS fallback — NO voice cloning).
- * - `Chatterbox-Multilingual-V3` and `F5-Hindi-24KHz` are explicitly listed as `isSupportedOnAndroid = false`
- *   so the UI never disguises Android TTS as Chatterbox or F5-Hindi or claims voice cloning is available on-device.
+ * Sole TTS Architecture Policy:
+ * - VoxCPM2 (2B GGUF via native `llama.cpp-omni` on `arm64-v8a`) is the ONLY voice-generation engine.
+ * - Android System TextToSpeech, Chatterbox, and F5-Hindi have been completely removed with zero fallback.
  */
 object HinglishTtsNormalizer {
 
+    const val VOXCPM2_ENGINE_ID = "VoxCPM2"
+    const val VOXCPM2_MODEL_ID = "voxcpm2_gguf"
+    const val VOXCPM2_MODEL_VERSION = "OpenBMB/VoxCPM2 (BaseLM-Q4_K_M + Acoustic-F16 GGUF)"
+    const val VOXCPM2_NATIVE_SAMPLE_RATE_HZ = 48000
+    const val DEFAULT_CFG_VALUE = 2.0f
+    const val DEFAULT_INFERENCE_STEPS = 10
+
     val AVAILABLE_TTS_ENGINES = listOf(
         TtsEngineDescriptor(
-            engineId = "Android-Speech-TTS",
-            displayName = "Android System TextToSpeech (Explicit Local Fallback)",
-            modelVersion = "android.speech.tts.TextToSpeech",
-            licenseName = "Android System Speech Engine",
-            runtimeType = "ANDROID_LOCAL_FALLBACK",
+            engineId = VOXCPM2_ENGINE_ID,
+            displayName = "VoxCPM2 (On-Device Neural TTS — 48 kHz GGUF)",
+            modelVersion = VOXCPM2_MODEL_VERSION,
+            licenseName = "Apache-2.0",
+            runtimeType = VerifiedModelCatalog.RUNTIME_LLAMA_CPP_OMNI_GGUF,
             isSupportedOnAndroid = true,
             isExperimentalArchived = false,
-            supportsVoiceCloning = false,
-            supportsReferenceAudio = false,
-            supportsNeuralEmotionControl = false,
-            supportedLanguages = "Hindi (hi-IN) + Indian English (en-IN) via installed Android TTS voice pack",
-            outputSampleRateHz = 24000,
-            supportedEmotions = listOf("NEUTRAL", "CALM", "EXCITED", "ANGRY", "SAD", "FEARFUL", "HAPPY"),
-            statusWarning = "Explicit on-device fallback: generic Android system voice via TextToSpeech.synthesizeToFile(). Pitch/rate adjustments only — NO voice cloning, NO reference-audio cloning, and NO neural emotion synthesis."
-        ),
-        TtsEngineDescriptor(
-            engineId = "Chatterbox-Multilingual-V3",
-            displayName = "Chatterbox Multilingual V3 (Unsupported on Android)",
-            modelVersion = "ResembleAI/chatterbox (500M LLaMA + S3Gen + HiFi-GAN)",
-            licenseName = "MIT License",
-            runtimeType = "UNSUPPORTED_ON_ANDROID",
-            isSupportedOnAndroid = false,
-            isExperimentalArchived = false,
-            supportsVoiceCloning = false, // False on Android because model cannot execute locally
-            supportsReferenceAudio = false,
-            supportsNeuralEmotionControl = false,
-            supportedLanguages = "23 languages incl. Hindi & English (Desktop PyTorch GPU only)",
-            outputSampleRateHz = 24000,
-            supportedEmotions = emptyList(),
-            statusWarning = "UNSUPPORTED ON ANDROID: Requires Python/PyTorch GPU runtime (~3.2 GB weights: T3 LLaMA + S3Gen + HiFi-GAN). No official ONNX/Android runtime exists. Android TTS is NEVER disguised as Chatterbox."
-        ),
-        TtsEngineDescriptor(
-            engineId = "F5-Hindi-24KHz",
-            displayName = "F5-Hindi-24KHz (Unsupported on Android)",
-            modelVersion = "SPRINGLab/F5-Hindi-24KHz (model_2500000.safetensors)",
-            licenseName = "CC-BY-4.0",
-            runtimeType = "UNSUPPORTED_ON_ANDROID",
-            isSupportedOnAndroid = false,
-            isExperimentalArchived = false,
-            supportsVoiceCloning = false, // False on Android because model cannot execute locally
-            supportsReferenceAudio = false,
-            supportsNeuralEmotionControl = false,
-            supportedLanguages = "Hindi (hi) — Desktop PyTorch GPU only",
-            outputSampleRateHz = 24000,
-            supportedEmotions = emptyList(),
-            statusWarning = "UNSUPPORTED ON ANDROID: Requires Python/PyTorch f5-tts + Vocos vocoder (~632 MB Safetensors). Not executable locally on Android without an ONNX/TFLite runtime export."
+            supportsVoiceCloning = true,
+            supportsReferenceAudio = true,
+            supportsNeuralEmotionControl = true,
+            supportedLanguages = "30 languages incl. Hindi (hi), English (en), Japanese (ja) — Mixed-Script Hindi-English supported",
+            outputSampleRateHz = VOXCPM2_NATIVE_SAMPLE_RATE_HZ,
+            supportedEmotions = listOf(
+                "NEUTRAL",
+                "CALM",
+                "EXCITED",
+                "ANGRY",
+                "SAD",
+                "FEARFUL",
+                "HAPPY",
+                "SHOUTING",
+                "WHISPERING"
+            ),
+            statusWarning = "Requires arm64-v8a Android device (~4 GB+ RAM headroom) and both verified VoxCPM2 GGUF files (2.83 GB total) downloaded in Model Library. Voice cloning runs ONLY when rights consent is explicitly confirmed on the speaker profile."
         )
     )
 
@@ -126,9 +115,9 @@ object HinglishTtsNormalizer {
     }
 
     /**
-     * Produces the exact clean speakable text sent directly to Android Speech TTS.
-     * Applies dictionary pronunciation overrides with longest-phrase boundary matching and strips
-     * any bracketed markers without mutating the user-visible display text.
+     * Produces the clean speakable pronunciation string sent to VoxCPM2.
+     * Applies dictionary pronunciation overrides with longest-phrase boundary matching
+     * without mutating the canonical Devanagari + English display/subtitle text.
      */
     fun prepareSpeakableText(
         displayMixedScriptText: String,
@@ -142,5 +131,65 @@ object HinglishTtsNormalizer {
             projectId = projectId,
             animeSeriesName = animeSeriesName
         )
+    }
+
+    /**
+     * Builds the native VoxCPM2 parenthesized natural-language style/emotion prefix
+     * (verified in upstream `OpenBMB/VoxCPM` and `llama.cpp-omni` `voxcpm2_cli.cpp`).
+     *
+     * Used in standalone `generate()` and controllable voice cloning `generate_with_clone()`.
+     * Never applied to visible display/subtitle text, and never used in continuation cloning
+     * where delivery style comes directly from the prompt reference clip.
+     *
+     * Returns empty string when emotion is NEUTRAL and speakingStyle has no explicit cue.
+     */
+    fun buildVoxCpm2EmotionControlPrefix(
+        emotion: String,
+        speakingStyle: String = ""
+    ): String {
+        val emotionCue = when (emotion.trim().uppercase()) {
+            "ANGRY" -> "angry, intense, sharp tone"
+            "SAD" -> "sad, soft, melancholic tone"
+            "HAPPY" -> "happy, warm, upbeat tone"
+            "EXCITED" -> "excited, energetic, fast-paced tone"
+            "FEARFUL" -> "fearful, tense, trembling tone"
+            "CALM" -> "calm, steady, composed tone"
+            "SHOUTING" -> "shouting, loud, forceful intense voice"
+            "WHISPERING" -> "whispering, quiet, breathy intimate voice"
+            else -> ""
+        }
+
+        val cleanStyle = speakingStyle.trim()
+            .takeIf {
+                it.isNotBlank() &&
+                    !it.equals("Natural", ignoreCase = true) &&
+                    !it.equals("Neutral", ignoreCase = true) &&
+                    !it.equals("Conversational", ignoreCase = true)
+            }
+            ?.replace("(", "")
+            ?.replace(")", "")
+            ?.take(48)
+            .orEmpty()
+
+        val parts = listOf(emotionCue, cleanStyle).filter { it.isNotBlank() }
+        if (parts.isEmpty()) return ""
+        return "(${parts.joinToString(", ")})"
+    }
+
+    /**
+     * Composes the final internal text passed to VoxCPM2's tokenizer/LM while keeping the
+     * visible Mixed-Script display text completely separate.
+     */
+    fun composeVoxCpm2InputText(
+        pronunciationText: String,
+        emotion: String,
+        speakingStyle: String,
+        applyStylePrefix: Boolean
+    ): Pair<String, Boolean> {
+        val cleanText = pronunciationText.trim()
+        if (cleanText.isEmpty() || !applyStylePrefix) return cleanText to false
+        val prefix = buildVoxCpm2EmotionControlPrefix(emotion, speakingStyle)
+        if (prefix.isEmpty()) return cleanText to false
+        return "$prefix$cleanText" to true
     }
 }

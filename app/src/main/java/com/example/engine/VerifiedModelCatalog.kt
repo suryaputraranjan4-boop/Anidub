@@ -5,7 +5,7 @@ import com.example.data.remote.DirectGeminiApiClient
 
 /**
  * Represents a single verified file belonging to an AI model package
- * (primary weights, tokenizer, config, vocabulary, pipeline YAML, or license).
+ * (primary weights, acoustic/vocoder GGUF, tokenizer, config, vocabulary, or license).
  */
 data class ModelArtifactFile(
     val filename: String,
@@ -33,20 +33,33 @@ data class ModelArtifactDiskStatus(
  *
  * Strict Honesty & Architecture Policy:
  * - Android-only local execution + Direct Gemini API as the ONLY intended online AI service.
+ * - VoxCPM2 (2B GGUF via native `llama.cpp-omni` on `arm64-v8a`) is the SOLE voice-generation engine.
+ * - All previous TTS engines (Android System TTS, Chatterbox, F5-Hindi) have been completely removed.
  * - Zero external Python/GPU worker dependencies or hidden remote fallbacks.
- * - Zero fake KB downloads, zero duplicate model entries (removed duplicate WeSpeaker entry).
+ * - Zero fake KB downloads, zero duplicate model entries.
  * - Accurately distinguishes:
- *   1. On-Device Neural ONNX (`ONNX_RUNTIME_COMPATIBLE`): Silero VAD ONNX (runs natively on Android via ONNX Runtime Mobile, verified via OrtSession load before marking `READY`).
- *   2. Built-in Android Local (`ANDROID_LOCAL`): Non-neural bandpass/residual DSP separator, non-neural F0/spectral acoustic clustering, Android System TextToSpeech (explicit generic fallback — NO voice cloning), and MediaCodec/MediaMuxer PCM mixer.
- *   3. Direct Gemini API (`DIRECT_GEMINI_API`): Online REST API using user's configured API key for Japanese->Mixed-Script translation, sentence splitting, review, and optional multimodal audio transcription.
- *   4. Unsupported Desktop PyTorch Models (`UNSUPPORTED_ON_ANDROID`): Whisper Large V3 Turbo, WhisperX Forced Alignment Pipeline (explicitly distinguished from Whisper), Chatterbox Multilingual V3 (explicit capability audit), F5-Hindi-24KHz, HTDemucs, and pyannote Speaker Diarization 3.1. Never disguised or falsely marked ready on Android.
+ *   1. On-Device Native GGUF (`LLAMA_CPP_OMNI_GGUF`): VoxCPM2 (2 verified GGUF files totaling 2.83 GB, verified via SHA-256 AND genuine native `VoxCPM2Runtime::init()` load check before marking `READY`).
+ *   2. On-Device Neural ONNX (`ONNX_RUNTIME_COMPATIBLE`): Silero VAD ONNX (verified via SHA-256 AND live `OrtSession` load check before marking `READY`).
+ *   3. Built-in Android Local (`ANDROID_LOCAL`): Non-neural bandpass/residual DSP separator, non-neural F0/spectral acoustic clustering, and MediaCodec/MediaMuxer PCM mixer.
+ *   4. Direct Gemini API (`DIRECT_GEMINI_API`): Online REST API using user's configured API key for Japanese->Mixed-Script translation, sentence splitting, review, and optional multimodal audio transcription.
+ *   5. Unsupported Desktop PyTorch Models (`UNSUPPORTED_ON_ANDROID`): Whisper Large V3 Turbo, WhisperX Forced Alignment Pipeline, HTDemucs, and pyannote Speaker Diarization 3.1.
  */
 object VerifiedModelCatalog {
 
     const val RUNTIME_ANDROID_LOCAL = "ANDROID_LOCAL"
     const val RUNTIME_ONNX_COMPATIBLE = "ONNX_RUNTIME_COMPATIBLE"
+    const val RUNTIME_LLAMA_CPP_OMNI_GGUF = "LLAMA_CPP_OMNI_GGUF"
     const val RUNTIME_DIRECT_GEMINI_API = "DIRECT_GEMINI_API"
     const val RUNTIME_UNSUPPORTED_ON_ANDROID = "UNSUPPORTED_ON_ANDROID"
+
+    // Official verified VoxCPM2 GGUF artifact constants (tc-mb/MiniCPM-V-Apps-gguf)
+    const val VOXCPM2_MODEL_ID = "voxcpm2_gguf"
+    const val VOXCPM2_BASE_LM_FILENAME = "VoxCPM2-BaseLM-Q4_K_M.gguf"
+    const val VOXCPM2_ACOUSTIC_FILENAME = "VoxCPM2-Acoustic-F16.gguf"
+    const val VOXCPM2_BASE_LM_BYTES = 1_002_374_880L
+    const val VOXCPM2_ACOUSTIC_BYTES = 1_825_096_352L
+    const val VOXCPM2_BASE_LM_SHA256 = "75806a47e11d48499a9ebcb9c0ca0750117975d08364043ecf7229625aaa160d"
+    const val VOXCPM2_ACOUSTIC_SHA256 = "5bde898488ad635ff55d24da53543768fa33d5e5cdc538ce190e5ef831038e85"
 
     // Distinct lifecycle / readiness states
     const val STATE_NOT_DOWNLOADED = "NOT_DOWNLOADED"
@@ -63,35 +76,39 @@ object VerifiedModelCatalog {
     const val STATE_KEY_SAVED_UNVERIFIED = "KEY_SAVED_UNVERIFIED"
 
     fun isLocalOrBuiltIn(runtimeCompatibility: String): Boolean {
-        return runtimeCompatibility in setOf(RUNTIME_ANDROID_LOCAL, RUNTIME_ONNX_COMPATIBLE)
+        return runtimeCompatibility in setOf(
+            RUNTIME_ANDROID_LOCAL,
+            RUNTIME_ONNX_COMPATIBLE,
+            RUNTIME_LLAMA_CPP_OMNI_GGUF
+        )
     }
 
     /**
-     * Only models that genuinely run locally on Android (ONNX Runtime Mobile) are downloadable.
-     * Desktop PyTorch models (`UNSUPPORTED_ON_ANDROID`) are blocked from fake/unusable downloads.
+     * Only models that genuinely run locally on Android (Native GGUF `llama.cpp-omni` or
+     * ONNX Runtime Mobile) are downloadable. Desktop PyTorch models are blocked from fake downloads.
      */
     fun isDownloadablePackage(model: ModelManifestEntity): Boolean {
-        return model.runtimeCompatibility == RUNTIME_ONNX_COMPATIBLE &&
+        return (model.runtimeCompatibility == RUNTIME_ONNX_COMPATIBLE ||
+            model.runtimeCompatibility == RUNTIME_LLAMA_CPP_OMNI_GGUF) &&
             parseManifest(model.filesManifestJson).isNotEmpty()
     }
 
     fun providerForModel(modelId: String): String = when (modelId) {
+        VOXCPM2_MODEL_ID -> "OpenBMB / tc-mb (VoxCPM2 Official GGUF)"
         "silero_vad_onnx" -> "Silero Team / ONNX Community"
         "direct_gemini_api" -> "Google AI Studio (Direct Gemini REST API)"
         "android_local_dsp_separator" -> "Built-in Android Kotlin DSP (Non-Neural)"
         "android_local_acoustic_dsp" -> "Built-in Android Kotlin DSP (Non-Neural)"
-        "android_system_tts_fallback" -> "Android System TextToSpeech (Fallback)"
         "android_local_media_mixer" -> "Android MediaCodec / MediaMuxer"
         "whisper_large_v3_turbo" -> "OpenAI (Desktop PyTorch / Safetensors)"
         "whisperx_alignment_pipeline" -> "m-bain / WhisperX (Desktop Python Pipeline)"
-        "chatterbox_multilingual_v3" -> "Resemble AI (Desktop PyTorch GPU)"
-        "f5_tts_hindi_24khz" -> "SPRINGLab IIT Madras (Desktop PyTorch)"
         "htdemucs_vocal_sep" -> "Alexandre Défossez / Demucs (Desktop PyTorch)"
         "pyannote_diarization_3_1" -> "pyannoteAI (Gated Desktop PyTorch)"
         else -> "Verified Catalog"
     }
 
     fun runtimeBadgeLabel(runtimeCompatibility: String): String = when (runtimeCompatibility) {
+        RUNTIME_LLAMA_CPP_OMNI_GGUF -> "On-Device Native GGUF (llama.cpp-omni)"
         RUNTIME_ANDROID_LOCAL -> "Android Local Built-In"
         RUNTIME_ONNX_COMPATIBLE -> "On-Device ONNX Runtime Mobile"
         RUNTIME_DIRECT_GEMINI_API -> "Direct Gemini REST API (Online)"
@@ -181,11 +198,31 @@ object VerifiedModelCatalog {
     }
 
     /**
-     * Honest Android-only model catalog with zero duplicate entries, verified ONNX metadata,
-     * Direct Gemini API integration, built-in local DSP/TTS modules, and transparent
-     * UNSUPPORTED_ON_ANDROID entries for desktop-only PyTorch models.
+     * Honest Android-only model catalog with VoxCPM2 as the sole TTS engine, Silero VAD ONNX,
+     * Direct Gemini API, built-in local DSP modules, and transparent UNSUPPORTED_ON_ANDROID
+     * entries for desktop-only non-TTS PyTorch models.
      */
     fun buildVerifiedModelCatalog(): List<ModelManifestEntity> {
+        // VoxCPM2 official GGUF artifacts (tc-mb/MiniCPM-V-Apps-gguf) — 2 verified files, 2,827,471,232 bytes (2.83 GB)
+        val voxCpm2Files = listOf(
+            ModelArtifactFile(
+                filename = VOXCPM2_BASE_LM_FILENAME,
+                relativePath = VOXCPM2_BASE_LM_FILENAME,
+                downloadUrl = "https://huggingface.co/tc-mb/MiniCPM-V-Apps-gguf/resolve/main/$VOXCPM2_BASE_LM_FILENAME",
+                expectedBytes = VOXCPM2_BASE_LM_BYTES,
+                expectedSha256 = VOXCPM2_BASE_LM_SHA256,
+                role = "WEIGHTS"
+            ),
+            ModelArtifactFile(
+                filename = VOXCPM2_ACOUSTIC_FILENAME,
+                relativePath = VOXCPM2_ACOUSTIC_FILENAME,
+                downloadUrl = "https://huggingface.co/tc-mb/MiniCPM-V-Apps-gguf/resolve/main/$VOXCPM2_ACOUSTIC_FILENAME",
+                expectedBytes = VOXCPM2_ACOUSTIC_BYTES,
+                expectedSha256 = VOXCPM2_ACOUSTIC_SHA256,
+                role = "WEIGHTS"
+            )
+        )
+
         // Silero VAD ONNX (onnx-community/silero-vad) — 2 verified files, 2,244,097 bytes (2.24 MB)
         val sileroFiles = listOf(
             ModelArtifactFile(
@@ -207,8 +244,38 @@ object VerifiedModelCatalog {
 
         return listOf(
             // =========================================================================
-            // 1. ON-DEVICE NEURAL MODEL (GENUINELY RUNNABLE ON ANDROID VIA ONNX RUNTIME)
+            // 1. ON-DEVICE NEURAL MODELS (GENUINELY RUNNABLE LOCALLY ON ANDROID)
             // =========================================================================
+            ModelManifestEntity(
+                modelId = VOXCPM2_MODEL_ID,
+                modelName = "VoxCPM2 (2B Neural TTS — Native GGUF)",
+                modelVersion = "OpenBMB/VoxCPM2 • BaseLM-Q4_K_M + Acoustic-F16",
+                specialistAgentNumber = 5,
+                category = "Neural Speech Synthesis & Consented Voice Cloning (Sole TTS Engine)",
+                purpose = "Sole voice-generation engine for all Hindi-English dialogue lines: 48 kHz studio speech synthesis, natural-language style/emotion prompting, and controllable / continuation voice cloning when speaker rights consent is confirmed.",
+                sourceUrl = "https://huggingface.co/tc-mb/MiniCPM-V-Apps-gguf",
+                fileFormat = "GGUF (BaseLM Q4_K_M 1.00 GB + Acoustic F16 1.83 GB = 2.83 GB)",
+                supportedLanguages = "30 languages incl. Hindi (hi), English (en), Japanese (ja) — Mixed-Script Hindi-English",
+                actualFilesNeededJson = voxCpm2Files.joinToString(", ") { it.filename },
+                filesManifestJson = serializeManifest(voxCpm2Files),
+                downloadArtifactUrl = voxCpm2Files.first().downloadUrl,
+                expectedSizeBytes = voxCpm2Files.sumOf { it.expectedBytes },
+                isSizeKnown = true,
+                licenseName = "Apache-2.0",
+                licenseNotes = "Official VoxCPM2 GGUF weights distributed for tc-mb/llama.cpp-omni (pinned commit eefebf4). No fallback TTS engine exists.",
+                runtimeCompatibility = RUNTIME_LLAMA_CPP_OMNI_GGUF,
+                compatibilitySummary = "Runs 100% locally on arm64-v8a Android via native JNI C++ runtime (libvoxcpm2_jni.so built from tc-mb/llama.cpp-omni). Marked READY only after BOTH GGUF files pass exact SHA-256 verification AND native VoxCPM2Runtime initialization succeeds.",
+                requiredDependencies = "Native arm64-v8a libvoxcpm2_jni.so (llama.cpp-omni) + ~3.5 GB free storage + ~4 GB RAM headroom",
+                isGatedHuggingFace = false,
+                isExperimentalArchived = false,
+                downloadState = STATE_NOT_DOWNLOADED,
+                verifiedFilesCount = 0,
+                totalFilesCount = voxCpm2Files.size,
+                sha256Checksum = "",
+                verificationLevel = "UNVERIFIED",
+                statusNote = "2 verified GGUF files (2.83 GB total). Download & verify to enable on-device VoxCPM2 voice generation."
+            ),
+
             ModelManifestEntity(
                 modelId = "silero_vad_onnx",
                 modelName = "Silero VAD (ONNX Runtime Mobile)",
@@ -342,44 +409,12 @@ object VerifiedModelCatalog {
             ),
 
             ModelManifestEntity(
-                modelId = "android_system_tts_fallback",
-                modelName = "Android System TextToSpeech (Explicit Local Fallback)",
-                modelVersion = "android.speech.tts.TextToSpeech",
-                specialistAgentNumber = 5,
-                category = "Hindi-English Speech Synthesis (Explicit Local Fallback)",
-                purpose = "On-device Hindi (hi-IN) / Indian English (en-IN) speech synthesis using Android's system TextToSpeech engine with dictionary pronunciation guidance and WSOLA duration alignment.",
-                sourceUrl = "Android System Framework (android.speech.tts.TextToSpeech)",
-                fileFormat = "Android System Speech Engine (Built-in)",
-                supportedLanguages = "Hindi (hi-IN) & Indian English (en-IN) via installed system voice pack",
-                actualFilesNeededJson = "Uses device's installed Google Speech Services / Android TTS voice data",
-                filesManifestJson = "[]",
-                downloadArtifactUrl = "",
-                expectedSizeBytes = 0L,
-                isSizeKnown = true,
-                licenseName = "Android System Speech Service",
-                licenseNotes = "Explicit generic system TTS fallback: NO voice cloning, NO reference-audio cloning, and NO neural emotion control. Never disguised as Chatterbox or F5-Hindi.",
-                runtimeCompatibility = RUNTIME_ANDROID_LOCAL,
-                compatibilitySummary = "Runs locally on Android using installed system TTS voices (pitch/rate adjustments only). Requires hi-IN or en-IN voice data installed in Android System Settings.",
-                requiredDependencies = "Android TextToSpeech + Installed hi-IN / en-IN voice data",
-                isGatedHuggingFace = false,
-                isExperimentalArchived = false,
-                downloadState = STATE_READY,
-                downloadProgressPercent = 100,
-                downloadedBytes = 0L,
-                verifiedFilesCount = 0,
-                totalFilesCount = 0,
-                installedVersion = "Android System TTS",
-                verificationLevel = "BUILT_IN",
-                statusNote = "Active explicit local fallback (Generic system voice — NO voice cloning)."
-            ),
-
-            ModelManifestEntity(
                 modelId = "android_local_media_mixer",
                 modelName = "Android MediaCodec / MediaMuxer & Streaming PCM Mixer",
                 modelVersion = "v1.2-Android-MediaFramework",
                 specialistAgentNumber = 7,
                 category = "Timeline, Mixing & Export (Built-In Local)",
-                purpose = "Lossless 16-bit PCM WSOLA time-stretching, streaming additive multitrack mixer, headroom limiter, UTF-8 Mixed-Script SRT/ASS subtitles, and MP4/WAV export.",
+                purpose = "Lossless 16-bit PCM WSOLA time-stretching, genuine sample-rate conversion, streaming additive multitrack mixer, headroom limiter, UTF-8 Mixed-Script SRT/ASS subtitles, and MP4/WAV export.",
                 sourceUrl = "Built-in Android Media Framework (MediaExtractor / MediaCodec / MediaMuxer)",
                 fileFormat = "Android System Media APIs + Native Kotlin PCM",
                 supportedLanguages = "Language-agnostic PCM / AAC / MP4 container",
@@ -464,64 +499,6 @@ object VerifiedModelCatalog {
                 totalFilesCount = 0,
                 verificationLevel = "UNSUPPORTED",
                 statusNote = "Unsupported on Android. WhisperX forced word-level alignment is not available locally; timings are marked ACOUSTIC_ESTIMATED."
-            ),
-
-            ModelManifestEntity(
-                modelId = "chatterbox_multilingual_v3",
-                modelName = "Chatterbox Multilingual V3 (Unsupported on Android)",
-                modelVersion = "ResembleAI/chatterbox (500M LLaMA + S3Gen + HiFi-GAN)",
-                specialistAgentNumber = 5,
-                category = "Voice Cloning & Expressive TTS (Unsupported on Android)",
-                purpose = "Zero-shot reference-audio voice cloning, cross-language multilingual speech, and neural emotion exaggeration.",
-                sourceUrl = "https://huggingface.co/ResembleAI/chatterbox",
-                fileFormat = "PyTorch Checkpoints (~3.2 GB: T3 500M LLaMA + S3Gen + HiFi-GAN + Tokenizer)",
-                supportedLanguages = "23 languages incl. Hindi & English (Desktop PyTorch GPU only)",
-                actualFilesNeededJson = "Requires PyTorch GPU runtime for T3 LLaMA, S3Gen flow matching, HiFi-GAN vocoder & VoiceEncoder (No Android runtime)",
-                filesManifestJson = "[]",
-                downloadArtifactUrl = "",
-                expectedSizeBytes = 0L,
-                isSizeKnown = false,
-                licenseName = "MIT License",
-                licenseNotes = "Verified capability audit: Reference-audio voice cloning, speaker conditioning, and emotion exaggeration require the full Python/PyTorch Chatterbox stack. Android TTS is NEVER disguised as Chatterbox.",
-                runtimeCompatibility = RUNTIME_UNSUPPORTED_ON_ANDROID,
-                compatibilitySummary = "UNSUPPORTED ON ANDROID: No official Android ONNX/TFLite runtime exists for Chatterbox's 500M LLaMA + S3Gen + HiFi-GAN architecture (~6+ GB RAM/VRAM). All Chatterbox cloning features are honestly disabled on Android.",
-                requiredDependencies = "Missing on Android: Python, PyTorch GPU/CUDA, chatterbox-tts, S3Gen, HiFi-GAN vocoder",
-                isGatedHuggingFace = false,
-                isExperimentalArchived = false,
-                downloadState = STATE_UNSUPPORTED_ON_ANDROID,
-                verifiedFilesCount = 0,
-                totalFilesCount = 0,
-                verificationLevel = "UNSUPPORTED",
-                statusNote = "Unsupported on Android. Voice cloning & reference-audio synthesis are unavailable locally; app uses explicit Android System TTS fallback."
-            ),
-
-            ModelManifestEntity(
-                modelId = "f5_tts_hindi_24khz",
-                modelName = "F5-Hindi-24KHz (Unsupported on Android)",
-                modelVersion = "SPRINGLab/F5-Hindi-24KHz (step 2,500,000)",
-                specialistAgentNumber = 5,
-                category = "Hindi Neural TTS (Unsupported on Android)",
-                purpose = "Hindi 24 kHz flow-matching neural TTS with Vocos vocoder.",
-                sourceUrl = "https://huggingface.co/SPRINGLab/F5-Hindi-24KHz",
-                fileFormat = "PyTorch Safetensors (632.17 MB) + Vocos Vocoder",
-                supportedLanguages = "Hindi (hi) — Desktop PyTorch GPU only",
-                actualFilesNeededJson = "632.17 MB model_2500000.safetensors + vocab.txt + Vocos vocoder (Desktop PyTorch only)",
-                filesManifestJson = "[]",
-                downloadArtifactUrl = "",
-                expectedSizeBytes = 632_168_396L,
-                isSizeKnown = true,
-                licenseName = "CC-BY-4.0",
-                licenseNotes = "Requires Python f5-tts + PyTorch + Vocos vocoder; no official Android ONNX/TFLite build is integrated.",
-                runtimeCompatibility = RUNTIME_UNSUPPORTED_ON_ANDROID,
-                compatibilitySummary = "UNSUPPORTED ON ANDROID: PyTorch flow-matching checkpoint cannot execute locally on Android. External remote worker support has been removed.",
-                requiredDependencies = "Missing on Android: Python, torch, f5-tts, vocos neural vocoder",
-                isGatedHuggingFace = false,
-                isExperimentalArchived = false,
-                downloadState = STATE_UNSUPPORTED_ON_ANDROID,
-                verifiedFilesCount = 0,
-                totalFilesCount = 0,
-                verificationLevel = "UNSUPPORTED",
-                statusNote = "Unsupported on Android (Desktop PyTorch 632.17 MB). App uses explicit Android System TTS fallback."
             ),
 
             ModelManifestEntity(

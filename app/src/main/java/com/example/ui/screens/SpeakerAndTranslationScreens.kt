@@ -101,6 +101,7 @@ fun SpeakerProfilesView(viewModel: StudioViewModel) {
         val sp = editingSpeaker!!
         var nameInput by remember(sp.id) { mutableStateOf(sp.characterName) }
         var consentConfirmed by remember(sp.id) { mutableStateOf(sp.rightsConsentConfirmed) }
+        var refTranscriptInput by remember(sp.id) { mutableStateOf(sp.referenceTranscript) }
 
         AlertDialog(
             onDismissRequest = { editingSpeaker = null },
@@ -123,15 +124,15 @@ fun SpeakerProfilesView(viewModel: StudioViewModel) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Source Voice Rights Confirmed",
+                                text = "Voice Cloning Rights Consent Confirmed",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = StudioTextPrimary
                             )
                             Text(
                                 text = if (consentConfirmed) {
-                                    "Cloning from source vocal reference permitted."
+                                    "VoxCPM2 voice cloning enabled using this speaker's reference WAV."
                                 } else {
-                                    "Unconfirmed: uses authorized generic studio voice fallback."
+                                    "Unconfirmed: VoxCPM2 runs in standalone voice mode (no cloning from auto-extracted clip)."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = StudioTextSecondary
@@ -146,12 +147,22 @@ fun SpeakerProfilesView(viewModel: StudioViewModel) {
                             )
                         )
                     }
+                    if (consentConfirmed) {
+                        OutlinedTextField(
+                            value = refTranscriptInput,
+                            onValueChange = { refTranscriptInput = it },
+                            label = { Text("Reference Clip Transcript (Optional)") },
+                            placeholder = { Text("Leave blank for controllable cloning; add exact clip words for continuation cloning") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.renameSpeakerCharacter(sp, nameInput, consentConfirmed)
+                        viewModel.renameSpeakerCharacter(sp, nameInput, consentConfirmed, refTranscriptInput)
                         editingSpeaker = null
                     }
                 ) {
@@ -176,7 +187,7 @@ fun SpeakerProfilesView(viewModel: StudioViewModel) {
         item {
             StudioSectionHeader(
                 title = "Speaker Profiles (Audio-Only)",
-                subtitle = "Remote pyannote/WeSpeaker diarization or non-neural acoustic F0/spectral fallback — zero facial recognition"
+                subtitle = "On-device non-neural acoustic F0/spectral clustering & consent-gated VoxCPM2 voice references — zero facial recognition"
             )
         }
 
@@ -194,7 +205,11 @@ fun SpeakerProfilesView(viewModel: StudioViewModel) {
         } else {
             items(speakers, key = { it.id }) { sp ->
                 val accent = speakerAccentColor(sp.speakerLabel)
-                val consentLabel = if (sp.rightsConsentConfirmed) "Source Voice (Consented)" else "Authorized Generic Fallback"
+                val consentLabel = when {
+                    sp.rightsConsentConfirmed && sp.referenceTranscript.isNotBlank() -> "VoxCPM2 Continuation Clone (Consented)"
+                    sp.rightsConsentConfirmed -> "VoxCPM2 Voice Cloning (Consented)"
+                    else -> "Standalone VoxCPM2 (No Cloning)"
+                }
                 val consentColor = if (sp.rightsConsentConfirmed) StudioEmerald else StudioAmber
 
                 StudioCard(padding = 16.dp) {

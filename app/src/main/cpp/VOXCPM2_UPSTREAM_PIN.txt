@@ -1,0 +1,8 @@
+Upstream Repository: https://github.com/tc-mb/llama.cpp-omni
+Pinned Commit SHA:   eefebf4e399a3cc99119cb097d6f4c9e8f329365
+Target Runtime:      VoxCPM2 Native C++ Runtime (tools/omni/voxcpm2/*)
+Target Android ABI:  arm64-v8a (16 KB flexible page sizes enabled)
+Verified GGUF Repo:  https://huggingface.co/tc-mb/MiniCPM-V-Apps-gguf
+Artifacts:
+  - VoxCPM2-BaseLM-Q4_K_M.gguf (1,002,374,880 bytes, SHA-256: 75806a47e11d48499a9ebcb9c0ca0750117975d08364043ecf7229625aaa160d)
+  - VoxCPM2-Acoustic-F16.gguf  (1,825,096,352 bytes, SHA-256: 5bde898488ad635ff55d24da53543768fa33d5e5cdc538ce190e5ef831038e85)

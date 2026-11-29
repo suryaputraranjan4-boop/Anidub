@@ -10,9 +10,9 @@ data class ProjectEntity(
     val animeSeriesName: String,
     val sourceLanguage: String = "ja-JP (Japanese)",
     val targetLanguage: String = "hi-Deva+en (Mixed-Script Hindi-English)",
-    val masterSampleRateHz: Int = 24000,
-    val preferredTtsEngine: String = "F5-Hindi-24KHz",
-    val preferredSeparationModel: String = "HTDemucs",
+    val masterSampleRateHz: Int = 48000,
+    val preferredTtsEngine: String = "VoxCPM2",
+    val preferredSeparationModel: String = "On-Device Bandpass/Residual DSP",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -145,9 +145,12 @@ data class SpeakerProfileEntity(
     val voiceSimilarityScore: Float = -1f, // -1f = unmeasured (single sample or uncompared)
     val voiceReferencePath: String,
     val voiceReferenceId: String,
+    val referenceTranscript: String = "", // Optional transcript of the consented reference WAV for VoxCPM2 continuation cloning
     val rightsConsentConfirmed: Boolean = false, // Strict default: FALSE until explicitly confirmed by user
     val useConsentedGenericVoiceFallback: Boolean = true,
-    val preferredTtsEngine: String = "F5-Hindi-24KHz",
+    val preferredTtsEngine: String = "VoxCPM2",
+    val voxcpmCfgValue: Float = 2.0f,
+    val voxcpmInferenceSteps: Int = 10,
     val dialogueCount: Int = 0,
     val voiceConsistencyScore: Float = -1f, // -1f = unmeasured
     val characterId: String = "",
@@ -192,7 +195,9 @@ data class VoiceGenerationRecordEntity(
     val actualDurationMs: Long,
     val timeStretchRatio: Float,
     val outputFilePath: String,
-    val sampleRateHz: Int = 24000,
+    val sampleRateHz: Int = 48000,
+    val cloningUsed: Boolean = false,
+    val generationParamsSummary: String = "",
     val status: String, // SUCCESS, RETRIED, FAILED
     val createdAt: Long = System.currentTimeMillis()
 )

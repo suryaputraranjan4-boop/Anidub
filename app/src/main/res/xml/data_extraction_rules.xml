@@ -1,19 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- Keystore-encrypted API keys cannot decrypt on a restored device; large models/media exceed quotas -->
+        <exclude domain="sharedpref" path="gemini_api_key_secure_prefs.xml" />
+        <exclude domain="file" path="verified_models/" />
+        <exclude domain="file" path="episodes/" />
+        <exclude domain="file" path="import_staging/" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="gemini_api_key_secure_prefs.xml" />
+        <exclude domain="file" path="verified_models/" />
+        <exclude domain="file" path="episodes/" />
+        <exclude domain="file" path="import_staging/" />
     </device-transfer>
-    -->
 </data-extraction-rules>

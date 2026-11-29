@@ -68,6 +68,8 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.DialogueSegmentEntity
 import com.example.data.local.TimelineTrackEntity
 import com.example.engine.HinglishTtsNormalizer
+import com.example.engine.VerifiedModelCatalog
+import com.example.engine.VoxCpm2RuntimeState
 import com.example.ui.components.ActiveContextBar
 import com.example.ui.components.AudioPlayPauseButton
 import com.example.ui.components.AudioWaveformCanvas
@@ -114,17 +116,18 @@ fun VoiceGenerationView(viewModel: StudioViewModel) {
     val speakers by viewModel.speakers.collectAsState()
     val history by viewModel.voiceGenerationRecords.collectAsState()
     val config by viewModel.studioConfig.collectAsState()
+    val models by viewModel.models.collectAsState()
+    val voxState by viewModel.voxCpm2State.collectAsState()
     val playback by viewModel.playbackState.collectAsState()
     val banner by viewModel.pipelineBanner.collectAsState()
-    val scope = rememberCoroutineScope()
 
     val speakersByLabel = remember(speakers) { speakers.associateBy { it.speakerLabel } }
     val groupedBatches = remember(batchDialogues) {
         batchDialogues.groupBy { it.speakerLabel }.toSortedMap()
     }
-    val selectedEngine = HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.find {
-        it.engineId == config.selectedTtsEngine && it.isSupportedOnAndroid
-    } ?: HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.first { it.isSupportedOnAndroid }
+    val voxManifest = remember(models) { models.find { it.modelId == VerifiedModelCatalog.VOXCPM2_MODEL_ID } }
+    val isVoxModelReady = voxManifest?.downloadState == VerifiedModelCatalog.STATE_READY && voxState.isArm64Supported
+    val voxDescriptor = HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.first()
 
     LazyColumn(
         modifier = Modifier
@@ -133,7 +136,7 @@ fun VoiceGenerationView(viewModel: StudioViewModel) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Honest Android-Only Voice Engine Status & Capability Matrix
+        // Sole On-Device Voice Synthesis Engine: VoxCPM2 (Native GGUF 48 kHz)
         item {
             StudioCard(elevated = true) {
                 Row(
@@ -141,80 +144,143 @@ fun VoiceGenerationView(viewModel: StudioViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Voice Synthesis Engine", style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
+                    Text("VoxCPM2 Voice Engine", style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
                     StatusPill(
-                        text = "ANDROID SYSTEM TTS",
-                        color = StudioCyan
+                        text = when {
+                            !voxState.isArm64Supported -> "UNSUPPORTED ABI"
+                            voxState.state == VoxCpm2RuntimeState.GENERATING -> "GENERATING"
+                            voxState.state == VoxCpm2RuntimeState.LOADING_MODELS -> "LOADING"
+                            voxState.isNativeLoaded -> "LOADED (48 kHz)"
+                            isVoxModelReady -> "READY (ON DEMAND)"
+                            else -> voxManifest?.downloadState?.replace('_', ' ') ?: "NOT DOWNLOADED"
+                        },
+                        color = when {
+                            !voxState.isArm64Supported -> StudioCrimson
+                            voxState.state == VoxCpm2RuntimeState.GENERATING || voxState.state == VoxCpm2RuntimeState.LOADING_MODELS -> StudioCyan
+                            voxState.isNativeLoaded || isVoxModelReady -> StudioEmerald
+                            else -> StudioAmber
+                        }
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Active Local Engine: ${selectedEngine.displayName}. Synthesizes real spoken Hindi-English audio on-device + WSOLA timing synchronization. Clearly labeled as a generic system TTS fallback — never disguised as Chatterbox or F5-Hindi.",
+                    text = "Sole voice-generation engine: ${voxDescriptor.displayName} via native llama.cpp-omni (arm64-v8a). Supports 48 kHz Hindi-English speech, parenthesized natural-language style/emotion prompts, and consent-gated voice cloning. Zero fallback to Android System TTS.",
                     style = MaterialTheme.typography.bodySmall,
                     color = StudioTextSecondary
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 MetadataChipRow(
                     items = listOf(
-                        "Voice Cloning" to if (selectedEngine.supportsVoiceCloning) "Yes" else "No",
-                        "Ref Audio" to if (selectedEngine.supportsReferenceAudio) "Yes" else "No",
-                        "Neural Emotion" to if (selectedEngine.supportsNeuralEmotionControl) "Yes" else "No",
-                        "Rate" to "${selectedEngine.outputSampleRateHz / 1000} kHz"
+                        "Cloning" to "Consented Only",
+                        "Style Prompt" to "Native Prefix",
+                        "Native Rate" to "48 kHz",
+                        "CFG / Steps" to "${"%.1f".format(config.voxcpmCfgValue)} / ${config.voxcpmInferenceSteps}"
                     )
                 )
+
                 Spacer(modifier = Modifier.height(10.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    HinglishTtsNormalizer.AVAILABLE_TTS_ENGINES.forEach { eng ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = eng.displayName,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (eng.isSupportedOnAndroid) StudioTextPrimary else StudioTextMuted
-                                )
-                                Text(
-                                    text = if (eng.isSupportedOnAndroid) {
-                                        "On-device Android Speech TTS • ${eng.supportedLanguages}"
-                                    } else {
-                                        eng.statusWarning ?: "Desktop PyTorch model — unsupported on Android"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (eng.isSupportedOnAndroid) StudioTextSecondary else StudioAmber
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            if (eng.isSupportedOnAndroid) {
-                                FilterChip(
-                                    selected = selectedEngine.engineId == eng.engineId,
-                                    onClick = {
-                                        scope.launch {
-                                            viewModel.prefsRepo.updateModelSelections(
-                                                asrVariant = config.selectedAsrVariant,
-                                                ttsEngine = eng.engineId,
-                                                separationModel = config.selectedSeparationModel
-                                            )
-                                        }
-                                    },
-                                    label = { Text("Active", style = MaterialTheme.typography.labelSmall) }
-                                )
-                            } else {
-                                StatusPill(text = "UNSUPPORTED", color = StudioAmber)
-                            }
-                        }
+                Text(
+                    text = "Runtime: ${voxState.activeNote}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (voxState.lastError != null) StudioCrimson else StudioTextSecondary
+                )
+
+                if (!isVoxModelReady) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    WarningBanner(
+                        message = if (!voxState.isArm64Supported) {
+                            "Device ABI (${voxState.deviceAbis}) is incompatible. VoxCPM2 requires an arm64-v8a Android device."
+                        } else {
+                            "VoxCPM2 weights (2.83 GB: BaseLM Q4_K_M + Acoustic F16) must be downloaded & verified in Model Library before generating audio."
+                        },
+                        isError = !voxState.isArm64Supported
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.openModelDetail(VerifiedModelCatalog.VOXCPM2_MODEL_ID) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("voice_gen_open_voxcpm2_model_btn"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Open VoxCPM2 in Model Library", color = StudioViolet)
                     }
                 }
-                if (!selectedEngine.statusWarning.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    WarningBanner(message = selectedEngine.statusWarning)
+
+                // VoxCPM2 Native Generation Controls: CFG Guidance Scale & Diffusion Steps
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "CFG Guidance Scale",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioTextPrimary
+                    )
+                    Text(
+                        text = "%.1f".format(config.voxcpmCfgValue),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
+                        color = StudioCyan
+                    )
                 }
+                Slider(
+                    value = config.voxcpmCfgValue,
+                    onValueChange = { v ->
+                        val snapped = ((v * 10f).toInt() / 10f).coerceIn(1.0f, 4.0f)
+                        viewModel.updateVoxCpm2Params(snapped, config.voxcpmInferenceSteps)
+                    },
+                    valueRange = 1.0f..4.0f,
+                    colors = SliderDefaults.colors(thumbColor = StudioCyan, activeTrackColor = StudioCyan)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Diffusion Inference Steps",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioTextPrimary
+                    )
+                    Text(
+                        text = "${config.voxcpmInferenceSteps} steps",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
+                        color = StudioViolet
+                    )
+                }
+                Slider(
+                    value = config.voxcpmInferenceSteps.toFloat(),
+                    onValueChange = { v ->
+                        viewModel.updateVoxCpm2Params(config.voxcpmCfgValue, v.toInt().coerceIn(4, 16))
+                    },
+                    valueRange = 4f..16f,
+                    steps = 11,
+                    colors = SliderDefaults.colors(thumbColor = StudioViolet, activeTrackColor = StudioViolet)
+                )
+
+                if (voxState.isNativeLoaded) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.unloadVoxCpm2Runtime("User released native memory") },
+                        enabled = !banner.isRunning,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("voice_gen_unload_voxcpm2_btn"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Unload VoxCPM2 from RAM (~2.8 GB)", color = StudioAmber)
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = { viewModel.runPipelineStages(9, 12) },
-                    enabled = !banner.isRunning && batchDialogues.any { it.romanHinglishText.isNotBlank() },
+                    enabled = !banner.isRunning && isVoxModelReady && batchDialogues.any { it.romanHinglishText.isNotBlank() },
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
@@ -227,7 +293,7 @@ fun VoiceGenerationView(viewModel: StudioViewModel) {
                 ) {
                     Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Generate Character Batches (A → B → C) & Mix")
+                    Text("Generate with VoxCPM2 (A → B → C) & Mix")
                 }
             }
         }
@@ -247,7 +313,7 @@ fun VoiceGenerationView(viewModel: StudioViewModel) {
             item {
                 StudioSectionHeader(
                     title = "Character-Wise Batch Queue",
-                    subtitle = "Executes all Speaker A lines, then Speaker B, then Speaker C while keeping global IDs"
+                    subtitle = "Executes all Speaker A lines, then Speaker B, then Speaker C via VoxCPM2 while keeping global IDs"
                 )
             }
 
@@ -270,8 +336,13 @@ fun VoiceGenerationView(viewModel: StudioViewModel) {
                                 color = StudioTextPrimary
                             )
                         }
+                        val modeBadge = when {
+                            sp?.rightsConsentConfirmed == true && sp.referenceTranscript.isNotBlank() -> "Continuation Clone"
+                            sp?.rightsConsentConfirmed == true -> "Consented Clone"
+                            else -> "Standalone VoxCPM2"
+                        }
                         StatusPill(
-                            text = if (sp?.rightsConsentConfirmed == true) "Source Ref" else "Generic Ref",
+                            text = modeBadge,
                             color = if (sp?.rightsConsentConfirmed == true) StudioEmerald else StudioAmber
                         )
                     }
