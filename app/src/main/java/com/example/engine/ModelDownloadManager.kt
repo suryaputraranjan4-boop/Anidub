@@ -476,6 +476,7 @@ class ModelDownloadManager(
                     reqBuilder.header("Range", "bytes=$existingPartBytes-")
                 }
 
+                var wasRange416 = false
                 httpClient.newCall(reqBuilder.build()).execute().use { response ->
                     if (!response.isSuccessful && response.code != 416) {
                         val httpMsg = "HTTP ${response.code} downloading ${artifact.relativePath}"
@@ -484,7 +485,9 @@ class ModelDownloadManager(
                         return@withContext Result.failure(IllegalStateException(httpMsg))
                     }
 
-                    if (response.code != 416) {
+                    if (response.code == 416) {
+                        wasRange416 = true
+                    } else {
                         val isResumed = response.code == 206 && existingPartBytes > 0L
                         var fileDownloaded = if (isResumed) existingPartBytes else 0L
                         val bodyStream = response.body?.byteStream()
@@ -533,8 +536,11 @@ class ModelDownloadManager(
                 )
 
                 if (!partialFile.exists() || partialFile.length() == 0L) {
+                    if (wasRange416) partialFile.delete()
                     val failed = model.copy(
                         downloadState = VerifiedModelCatalog.STATE_FAILED,
+                        downloadedBytes = cumulativeVerifiedBytes,
+                        downloadProgressPercent = computePct(cumulativeVerifiedBytes, totalExpectedBytes),
                         statusNote = "Downloaded file ${artifact.relativePath} is empty or missing."
                     )
                     dao.updateModel(failed)
@@ -543,10 +549,20 @@ class ModelDownloadManager(
 
                 if (artifact.expectedBytes > 0L && partialFile.length() != artifact.expectedBytes) {
                     val actual = partialFile.length()
+                    val removedStalePart = wasRange416 || actual > artifact.expectedBytes
+                    if (removedStalePart) {
+                        partialFile.delete()
+                    }
+                    val remainingBytes = if (partialFile.exists()) cumulativeVerifiedBytes + actual else cumulativeVerifiedBytes
                     val failed = model.copy(
                         downloadState = VerifiedModelCatalog.STATE_FAILED,
-                        downloadedBytes = cumulativeVerifiedBytes + actual,
-                        statusNote = "Size mismatch on ${artifact.relativePath}: got $actual B, expected ${artifact.expectedBytes} B."
+                        downloadedBytes = remainingBytes,
+                        downloadProgressPercent = computePct(remainingBytes, totalExpectedBytes),
+                        statusNote = if (removedStalePart) {
+                            "Resumed partial mismatch on ${artifact.relativePath}: got $actual B, expected ${artifact.expectedBytes} B. Corrupt partial file removed; tap Retry to restart."
+                        } else {
+                            "Size mismatch on ${artifact.relativePath}: got $actual B, expected ${artifact.expectedBytes} B."
+                        }
                     )
                     dao.updateModel(failed)
                     return@withContext Result.failure(IllegalStateException(failed.statusNote))
@@ -680,6 +696,7 @@ class ModelDownloadManager(
         var primarySha = ""
 
         for (art in artifacts) {
+            coroutineContext.ensureActive()
             val file = File(modelDir, art.relativePath)
             if (!file.exists() || file.length() == 0L) {
                 val missing = model.copy(
@@ -802,12 +819,13 @@ class ModelDownloadManager(
         }
     }
 
-    fun computeSha256Hex(file: File): String {
+    suspend fun computeSha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { fis ->
             val buf = ByteArray(64 * 1024)
             var r: Int
             while (fis.read(buf).also { r = it } != -1) {
+                coroutineContext.ensureActive()
                 digest.update(buf, 0, r)
             }
         }

@@ -80,7 +80,7 @@ class StudioPreferencesRepository(private val context: Context) {
             geminiModelName = storedModel,
             selectedAsrVariant = effectiveAsr,
             selectedTtsEngine = effectiveTts,
-            voxcpmCfgValue = (prefs[Keys.VOXCPM_CFG] ?: 2.0f).coerceIn(1.0f, 5.0f),
+            voxcpmCfgValue = (prefs[Keys.VOXCPM_CFG] ?: 2.0f).coerceIn(1.0f, 4.0f),
             voxcpmInferenceSteps = (prefs[Keys.VOXCPM_STEPS] ?: 10).coerceIn(4, 20),
             selectedSeparationModel = effectiveSep,
             defaultExportResolution = prefs[Keys.EXPORT_RES] ?: "Source Passthrough",
@@ -112,7 +112,7 @@ class StudioPreferencesRepository(private val context: Context) {
     suspend fun updateVoxCpm2GenerationParams(cfgValue: Float, inferenceSteps: Int) {
         context.studioDataStore.edit {
             it[Keys.SELECTED_TTS] = HinglishTtsNormalizer.VOXCPM2_ENGINE_ID
-            it[Keys.VOXCPM_CFG] = cfgValue.coerceIn(1.0f, 5.0f)
+            it[Keys.VOXCPM_CFG] = cfgValue.coerceIn(1.0f, 4.0f)
             it[Keys.VOXCPM_STEPS] = inferenceSteps.coerceIn(4, 20)
         }
     }

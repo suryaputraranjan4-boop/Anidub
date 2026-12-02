@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Preserve VoxCPM2 native JNI bridge class and methods under R8/ProGuard
+-keep class com.example.engine.VoxCpm2NativeBridge {
+    *;
+}

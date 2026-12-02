@@ -1,0 +1,20 @@
+#version 450
+
+#include "types.glsl"
+#include "unary_elementwise_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const float GELU_COEF_A    = 0.044715f;
+    const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+    const uint i = get_idx();
+
+    if (i >= p.ne) {
+        return;
+    }
+
+    const float xi = float(data_a[unary_load_idx(i)]);
+    const float val = SQRT_2_OVER_PI*xi*(1.0f + GELU_COEF_A*xi*xi);
+    data_d[unary_store_idx(i)] = D_TYPE(0.5f*xi*(2.0f - 2.0f / (exp(2 * val) + 1)));
+}

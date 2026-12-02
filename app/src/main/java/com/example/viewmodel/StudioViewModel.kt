@@ -55,6 +55,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileOutputStream
 
@@ -140,6 +142,7 @@ data class PipelineBannerState(
 )
 
 data class UndoTimelineSnapshot(
+    val episodeId: Long,
     val description: String,
     val dialogueTimestamps: Map<Long, Long>
 )
@@ -207,12 +210,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _timelineZoom = MutableStateFlow(1.0f)
     val timelineZoom: StateFlow<Float> = _timelineZoom.asStateFlow()
 
+    private val timelineHistoryLock = Any()
+    private val timelineEditMutex = Mutex()
     private val undoStack = ArrayDeque<UndoTimelineSnapshot>()
     private val redoStack = ArrayDeque<UndoTimelineSnapshot>()
     private val _canUndo = MutableStateFlow(false)
     val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
     private val _canRedo = MutableStateFlow(false)
     val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
+
+    private fun clearTimelineHistory() {
+        synchronized(timelineHistoryLock) {
+            undoStack.clear()
+            redoStack.clear()
+            _canUndo.value = false
+            _canRedo.value = false
+        }
+    }
 
     val playbackState: StateFlow<AudioPlaybackState> = audioPlayer.playbackState
 
@@ -408,6 +422,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectActiveEpisode(episodeId: Long, projectId: Long, navigateToProduction: Boolean = false) {
+        if (_activeEpisodeId.value != episodeId) {
+            clearTimelineHistory()
+        }
         _activeEpisodeId.value = episodeId
         _selectedDialogueId.value = null
         audioPlayer.stop()
@@ -430,6 +447,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 if (dir.exists()) dir.deleteRecursively()
             }
             if (eps.any { it.id == _activeEpisodeId.value }) {
+                clearTimelineHistory()
                 val remaining = dao.observeAllEpisodes().first()
                 val nextEp = remaining.firstOrNull()
                 _activeEpisodeId.value = nextEp?.id ?: 0L
@@ -733,6 +751,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
+                clearTimelineHistory()
                 _activeEpisodeId.value = placeholderEpId
                 prefsRepo.setActiveProjectAndEpisode(projId, placeholderEpId)
 
@@ -1409,22 +1428,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun adjustDialogueTimelinePosition(dialogue: DialogueSegmentEntity, deltaMs: Long) {
         viewModelScope.launch(Dispatchers.IO) {
-            val all = dao.getDialoguesChronologicalOnce(dialogue.episodeId)
-            undoStack.addLast(
-                UndoTimelineSnapshot(
-                    description = "Move ${dialogue.dialogueId}",
-                    dialogueTimestamps = all.associate { it.id to it.timelineStartMs }
-                )
-            )
-            redoStack.clear()
-            _canUndo.value = undoStack.isNotEmpty()
-            _canRedo.value = false
+            timelineEditMutex.withLock {
+                if (_activeEpisodeId.value != dialogue.episodeId) return@withLock
+                val all = dao.getDialoguesChronologicalOnce(dialogue.episodeId)
+                val latestDialogue = all.find { it.id == dialogue.id } ?: dialogue
+                synchronized(timelineHistoryLock) {
+                    if (undoStack.size >= 50) undoStack.removeFirst()
+                    undoStack.addLast(
+                        UndoTimelineSnapshot(
+                            episodeId = dialogue.episodeId,
+                            description = "Move ${latestDialogue.dialogueId}",
+                            dialogueTimestamps = all.associate { it.id to it.timelineStartMs }
+                        )
+                    )
+                    redoStack.clear()
+                    _canUndo.value = undoStack.isNotEmpty()
+                    _canRedo.value = false
+                }
 
-            val newStart = (dialogue.timelineStartMs + deltaMs).coerceAtLeast(0L)
-            dao.updateDialogue(dialogue.copy(timelineStartMs = newStart))
-            val ep = dao.getEpisodeById(dialogue.episodeId)
-            if (ep != null) {
-                try { coordinator.runStage12Agent7MultitrackMixing(ep) } catch (_: Exception) {}
+                val newStart = (latestDialogue.timelineStartMs + deltaMs).coerceAtLeast(0L)
+                dao.updateDialogue(latestDialogue.copy(timelineStartMs = newStart))
+                val ep = dao.getEpisodeById(dialogue.episodeId)
+                if (ep != null) {
+                    try { coordinator.runStage12Agent7MultitrackMixing(ep) } catch (_: Exception) {}
+                }
             }
         }
     }
@@ -1437,50 +1464,80 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun undoTimelineEdit() {
-        if (undoStack.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val epId = _activeEpisodeId.value
-            val currentAll = dao.getDialoguesChronologicalOnce(epId)
-            redoStack.addLast(
-                UndoTimelineSnapshot(
-                    description = "Redo",
-                    dialogueTimestamps = currentAll.associate { it.id to it.timelineStartMs }
-                )
-            )
-            val snapshot = undoStack.removeLast()
-            for (dlg in currentAll) {
-                val restoredStart = snapshot.dialogueTimestamps[dlg.id] ?: dlg.timelineStartMs
-                if (restoredStart != dlg.timelineStartMs) {
-                    dao.updateDialogue(dlg.copy(timelineStartMs = restoredStart))
+            timelineEditMutex.withLock {
+                val epId = _activeEpisodeId.value
+                val currentAll = dao.getDialoguesChronologicalOnce(epId)
+                val snapshot = synchronized(timelineHistoryLock) {
+                    val candidate = undoStack.lastOrNull() ?: return@synchronized null
+                    if (candidate.episodeId != epId) {
+                        undoStack.clear()
+                        redoStack.clear()
+                        _canUndo.value = false
+                        _canRedo.value = false
+                        return@synchronized null
+                    }
+                    undoStack.removeLast()
+                    if (redoStack.size >= 50) redoStack.removeFirst()
+                    redoStack.addLast(
+                        UndoTimelineSnapshot(
+                            episodeId = epId,
+                            description = "Redo",
+                            dialogueTimestamps = currentAll.associate { it.id to it.timelineStartMs }
+                        )
+                    )
+                    _canUndo.value = undoStack.isNotEmpty()
+                    _canRedo.value = redoStack.isNotEmpty()
+                    candidate
+                } ?: return@withLock
+
+                for (dlg in currentAll) {
+                    val restoredStart = snapshot.dialogueTimestamps[dlg.id] ?: dlg.timelineStartMs
+                    if (restoredStart != dlg.timelineStartMs) {
+                        dao.updateDialogue(dlg.copy(timelineStartMs = restoredStart))
+                    }
                 }
+                dao.getEpisodeById(epId)?.let { try { coordinator.runStage12Agent7MultitrackMixing(it) } catch (_: Exception) {} }
             }
-            _canUndo.value = undoStack.isNotEmpty()
-            _canRedo.value = redoStack.isNotEmpty()
-            dao.getEpisodeById(epId)?.let { try { coordinator.runStage12Agent7MultitrackMixing(it) } catch (_: Exception) {} }
         }
     }
 
     fun redoTimelineEdit() {
-        if (redoStack.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val epId = _activeEpisodeId.value
-            val currentAll = dao.getDialoguesChronologicalOnce(epId)
-            undoStack.addLast(
-                UndoTimelineSnapshot(
-                    description = "Undo",
-                    dialogueTimestamps = currentAll.associate { it.id to it.timelineStartMs }
-                )
-            )
-            val snapshot = redoStack.removeLast()
-            for (dlg in currentAll) {
-                val restoredStart = snapshot.dialogueTimestamps[dlg.id] ?: dlg.timelineStartMs
-                if (restoredStart != dlg.timelineStartMs) {
-                    dao.updateDialogue(dlg.copy(timelineStartMs = restoredStart))
+            timelineEditMutex.withLock {
+                val epId = _activeEpisodeId.value
+                val currentAll = dao.getDialoguesChronologicalOnce(epId)
+                val snapshot = synchronized(timelineHistoryLock) {
+                    val candidate = redoStack.lastOrNull() ?: return@synchronized null
+                    if (candidate.episodeId != epId) {
+                        undoStack.clear()
+                        redoStack.clear()
+                        _canUndo.value = false
+                        _canRedo.value = false
+                        return@synchronized null
+                    }
+                    redoStack.removeLast()
+                    if (undoStack.size >= 50) undoStack.removeFirst()
+                    undoStack.addLast(
+                        UndoTimelineSnapshot(
+                            episodeId = epId,
+                            description = "Undo",
+                            dialogueTimestamps = currentAll.associate { it.id to it.timelineStartMs }
+                        )
+                    )
+                    _canUndo.value = undoStack.isNotEmpty()
+                    _canRedo.value = redoStack.isNotEmpty()
+                    candidate
+                } ?: return@withLock
+
+                for (dlg in currentAll) {
+                    val restoredStart = snapshot.dialogueTimestamps[dlg.id] ?: dlg.timelineStartMs
+                    if (restoredStart != dlg.timelineStartMs) {
+                        dao.updateDialogue(dlg.copy(timelineStartMs = restoredStart))
+                    }
                 }
+                dao.getEpisodeById(epId)?.let { try { coordinator.runStage12Agent7MultitrackMixing(it) } catch (_: Exception) {} }
             }
-            _canUndo.value = undoStack.isNotEmpty()
-            _canRedo.value = redoStack.isNotEmpty()
-            dao.getEpisodeById(epId)?.let { try { coordinator.runStage12Agent7MultitrackMixing(it) } catch (_: Exception) {} }
         }
     }
 

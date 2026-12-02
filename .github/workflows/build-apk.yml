@@ -45,7 +45,7 @@ jobs:
 
       - name: Install project Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0"
+          sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v6

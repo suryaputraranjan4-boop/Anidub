@@ -1,0 +1,24 @@
+#version 450
+
+#include "types.glsl"
+#include "unary_elementwise_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i = get_idx();
+
+    if (i >= p.ne) {
+        return;
+    }
+
+    const float x = float(data_a[unary_load_idx(i)]);
+    float result;
+    // Round halfway cases away from zero as roundf does.
+    if (x >= 0.0) {
+        result = floor(x + 0.5);
+    } else {
+        result = ceil(x - 0.5);
+    }
+    data_d[unary_store_idx(i)] = D_TYPE(result);
+}

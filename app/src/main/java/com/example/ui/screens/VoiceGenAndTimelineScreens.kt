@@ -62,6 +62,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -794,7 +797,7 @@ fun MultitrackTimelineScreen(viewModel: StudioViewModel) {
                         // Time Ruler Row
                         item(key = "ruler") {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(modifier = Modifier.width(120.dp)) {
+                                Box(modifier = Modifier.width(128.dp)) {
                                     Text(
                                         text = "TRACKS (${tracks.size})",
                                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
@@ -836,39 +839,59 @@ fun MultitrackTimelineScreen(viewModel: StudioViewModel) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(72.dp),
+                                    .height(80.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 // Left Track Control Header (Mute / Solo / Title)
                                 Column(
                                     modifier = Modifier
-                                        .width(120.dp)
+                                        .width(128.dp)
                                         .fillMaxHeight()
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(StudioSurfaceElevated)
                                         .border(1.dp, StudioBorderSubtle, RoundedCornerShape(8.dp))
-                                        .padding(6.dp),
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(
-                                        text = track.trackTitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = StudioTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        MiniDawToggle("M", track.isMuted, StudioCrimson) {
-                                            viewModel.updateTimelineTrackControls(track, track.volumeGain, !track.isMuted, track.isSolo)
-                                        }
-                                        MiniDawToggle("S", track.isSolo, StudioAmber) {
-                                            viewModel.updateTimelineTrackControls(track, track.volumeGain, track.isMuted, !track.isSolo)
-                                        }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = track.trackTitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = StudioTextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f).padding(end = 4.dp)
+                                        )
                                         Text(
                                             text = "${(track.volumeGain * 100).toInt()}%",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                                             color = StudioTextMuted
                                         )
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        MiniDawToggle(
+                                            label = "M",
+                                            active = track.isMuted,
+                                            activeColor = StudioCrimson,
+                                            accessibilityLabel = "Mute ${track.trackTitle}"
+                                        ) {
+                                            viewModel.updateTimelineTrackControls(track, track.volumeGain, !track.isMuted, track.isSolo)
+                                        }
+                                        MiniDawToggle(
+                                            label = "S",
+                                            active = track.isSolo,
+                                            activeColor = StudioAmber,
+                                            accessibilityLabel = "Solo ${track.trackTitle}"
+                                        ) {
+                                            viewModel.updateTimelineTrackControls(track, track.volumeGain, track.isMuted, !track.isSolo)
+                                        }
                                     }
                                 }
 
@@ -1003,22 +1026,30 @@ private fun MiniDawToggle(
     label: String,
     active: Boolean,
     activeColor: Color,
+    accessibilityLabel: String,
     onClick: () -> Unit
 ) {
-    Surface(
+    Box(
         modifier = Modifier
-            .size(width = 28.dp, height = 26.dp)
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(5.dp),
-        color = if (active) activeColor.copy(alpha = 0.25f) else StudioSurface,
-        border = BorderStroke(1.dp, if (active) activeColor else StudioBorderSubtle)
+            .size(48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .semantics { contentDescription = accessibilityLabel }
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = if (active) activeColor else StudioTextMuted
-            )
+        Surface(
+            modifier = Modifier.size(width = 34.dp, height = 28.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = if (active) activeColor.copy(alpha = 0.25f) else StudioSurface,
+            border = BorderStroke(1.dp, if (active) activeColor else StudioBorderSubtle)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = if (active) activeColor else StudioTextMuted
+                )
+            }
         }
     }
 }
