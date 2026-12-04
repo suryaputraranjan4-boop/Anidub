@@ -1144,15 +1144,19 @@ class SevenSpecialistAgentsCoordinator(
         val savedProfilesByLabel = savedProjectSpeakers.associateBy { it.speakerLabel }
         val knownAssignments = mutableListOf<Pair<DialogueSegmentEntity, DiscoveredCluster>>()
         val fallbackSlices = mutableListOf<Pair<DialogueSegmentEntity, AcousticVoiceFeatures?>>()
+        val fallbackCountsBySpeaker = mutableMapOf<String, Int>()
 
         for (dlg in dialogues) {
             val sliceFile = File(dlg.originalAudioSlicePath)
             val strictWav = AudioDspEngine.validateAudioFileStrict(sliceFile)
             val pcm = if (strictWav.isSuccess) AudioDspEngine.readWavFile(sliceFile) else null
             val acoustic = if (pcm != null && pcm.samples.isNotEmpty()) AudioDspEngine.analyzeVoiceSegment(pcm) else null
+            // Source dialogue clips can be much quieter than final synthesized speech.
+            // Use a source-analysis threshold separate from the stricter export/QC threshold.
             val hasUsableVoice = strictWav.isSuccess &&
-                strictWav.getOrThrow().rmsDbfs > FinalVerificationAgent.NON_SILENT_RMS_THRESHOLD_DBFS &&
+                strictWav.getOrThrow().rmsDbfs > -70.0f &&
                 acoustic != null &&
+                acoustic.f0MeanHz > 0f &&
                 acoustic.embedding.any { it != 0f }
 
             if (!hasUsableVoice || acoustic == null) {
@@ -1284,6 +1288,7 @@ class SevenSpecialistAgentsCoordinator(
             val target = knownAssignments.minByOrNull { assignment ->
                 abs(assignment.first.originalStartMs - dlg.originalStartMs)
             }?.second ?: clusters.first()
+            fallbackCountsBySpeaker[target.label] = (fallbackCountsBySpeaker[target.label] ?: 0) + 1
             val charId = target.matchedSavedProfile?.characterId?.takeIf { it.isNotBlank() }
                 ?: "CHAR-${episode.projectId}-${target.label}"
             updatedDialogues.add(
@@ -1352,7 +1357,7 @@ class SevenSpecialistAgentsCoordinator(
                 preferredTtsEngine = preservedTts,
                 voxcpmCfgValue = existingProfile?.voxcpmCfgValue ?: HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
                 voxcpmInferenceSteps = existingProfile?.voxcpmInferenceSteps ?: HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS,
-                dialogueCount = count,
+                dialogueCount = count + (fallbackCountsBySpeaker[cluster.label] ?: 0),
                 voiceConsistencyScore = avgSim,
                 characterId = charId,
                 visualIdentityNote = "Audio-Only On-Device Acoustic F0 & Spectral Clustering (Non-Neural; No visual/gender assumptions)$continuityTag",
@@ -1361,9 +1366,10 @@ class SevenSpecialistAgentsCoordinator(
         }
         dao.replaceSpeakersAtomic(episode.id, speakerEntities)
 
-        val identifiedCount = updatedDialogues.size
+        val acousticallyProfiledCount = knownAssignments.size
         val fallbackCount = fallbackSlices.size
-        val stageStatus = if (speakerEntities.isNotEmpty() && identifiedCount > 0) StageStatus.COMPLETED else StageStatus.FAILED
+        val assignedCount = updatedDialogues.size
+        val stageStatus = if (speakerEntities.isNotEmpty() && assignedCount > 0) StageStatus.COMPLETED else StageStatus.FAILED
         val errNote = if (fallbackCount > 0) {
             "$fallbackCount line(s) used the nearest voiced speaker as a low-confidence fallback. Confidence remains unmeasured."
         } else null
@@ -1373,7 +1379,7 @@ class SevenSpecialistAgentsCoordinator(
             agentNumber = 3,
             stageNumber = 6,
             agentName = "Agent 3 — Acoustic Speaker Analysis (Non-Neural)",
-            operation = "Clustered ${speakerEntities.size} speaker(s) ($identifiedCount/${updatedDialogues.size} dialogues identified)",
+            operation = "Clustered ${speakerEntities.size} speaker(s): $acousticallyProfiledCount acoustically profiled, $fallbackCount low-confidence fallback(s)",
             modelUsed = "On-Device Acoustic F0 & Spectral Clustering (Non-Neural)",
             runtimeMode = "ON_DEVICE_ANDROID",
             inputSummary = "${updatedDialogues.size} vocal dialogue slices",
@@ -1385,7 +1391,7 @@ class SevenSpecialistAgentsCoordinator(
             } else {
                 "0 speakers identified"
             },
-            completed = identifiedCount,
+            completed = assignedCount,
             total = updatedDialogues.size,
             status = stageStatus.name,
             errorDetails = errNote,
