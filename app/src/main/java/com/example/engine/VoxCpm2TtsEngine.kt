@@ -718,12 +718,15 @@ class VoxCpm2TtsEngine(private val context: Context) {
             }
             val refFile = File(refPath)
             val validation = AudioDspEngine.validateAudioFileStrict(refFile)
-            if (validation.isFailure || validation.getOrNull()?.durationMs?.let { it < 200L } == true) {
+            val referenceDurationMs = validation.getOrNull()?.durationMs
+            if (validation.isFailure || referenceDurationMs == null || referenceDurationMs !in 200L..30_000L) {
+                val reasonDetail = validation.exceptionOrNull()?.localizedMessage
+                    ?: "duration ${referenceDurationMs ?: 0L} ms is outside 200 ms–30 s"
                 return VoxCpm2CloningDecision(
                     mode = VoxCpm2CloningMode.NONE,
                     referenceWavPath = null,
                     referenceTranscript = null,
-                    reason = "Voice cloning skipped: reference WAV invalid or < 200 ms (${validation.exceptionOrNull()?.localizedMessage ?: "too short"})."
+                    reason = "Voice cloning skipped: reference WAV is invalid or outside the supported 200 ms–30 s window ($reasonDetail)."
                 )
             }
             val transcript = speakerProfile.referenceTranscript.trim()
