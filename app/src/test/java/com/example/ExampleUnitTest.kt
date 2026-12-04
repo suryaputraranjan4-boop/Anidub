@@ -118,7 +118,11 @@ class ExampleUnitTest {
         val afterThird = AudioDspEngine.mergeNormalizedEmbeddingCentroid(afterSecond, third, 2)
 
         assertTrue(afterSecond[0] > 0f && afterSecond[1] > 0f)
-        assertEquals(1f, kotlin.math.sqrt(afterThird.sumOf { it * it }), 0.0001f)
+        assertEquals(
+            1f,
+            kotlin.math.sqrt(afterThird.sumOf { it.toDouble() * it.toDouble() }).toFloat(),
+            0.0001f
+        )
         assertTrue(afterThird[0] > 0f && afterThird[1] > 0f && afterThird[2] > 0f)
     }
 
