@@ -45,13 +45,26 @@ class WeSpeakerEmbeddingOnnxEngine private constructor(
 
             val features = computeLogMelFbank(mono16k.samples, SAMPLE_RATE)
             require(features.isNotEmpty()) { "Could not extract WeSpeaker filterbank features." }
+            require(hasMinimumInferenceFrames(features.size)) {
+                "WeSpeaker requires at least $FIXED_FRAMES feature frames (~2.02 seconds); " +
+                    "this short dialogue must use the acoustic fallback instead of padded neural inference."
+            }
 
+            // Only feed complete windows to the fixed 200-frame speaker model. Repeating the final
+            // frame of a short utterance creates artificial evidence and can corrupt speaker identity.
             val windowEmbeddings = mutableListOf<FloatArray>()
-            var start = 0
-            while (start < features.size) {
+            val lastValidStart = features.size - FIXED_FRAMES
+            val windowStarts = mutableListOf<Int>()
+            var nextStart = 0
+            while (nextStart <= lastValidStart) {
+                windowStarts.add(nextStart)
+                nextStart += WINDOW_HOP_FRAMES
+            }
+            if (windowStarts.last() != lastValidStart) windowStarts.add(lastValidStart)
+
+            for (start in windowStarts) {
                 val window = Array(FIXED_FRAMES) { frameIndex ->
-                    val sourceIndex = (start + frameIndex).coerceAtMost(features.lastIndex)
-                    features[sourceIndex].copyOf()
+                    features[start + frameIndex].copyOf()
                 }
                 applyCepstralMeanNormalization(window)
 
@@ -85,9 +98,6 @@ class WeSpeakerEmbeddingOnnxEngine private constructor(
                 } finally {
                     tensor.close()
                 }
-
-                if (start + FIXED_FRAMES >= features.size) break
-                start += WINDOW_HOP_FRAMES
             }
 
             // Overlapping 2-second windows are averaged and normalized to one stable speaker vector.
@@ -123,6 +133,8 @@ class WeSpeakerEmbeddingOnnxEngine private constructor(
         private const val EMBEDDING_DIM = 256
         private const val PREEMPHASIS = 0.97
         private const val LOG_FLOOR = 1e-10
+
+        internal fun hasMinimumInferenceFrames(frameCount: Int): Boolean = frameCount >= FIXED_FRAMES
 
         fun open(modelFile: File): Result<WeSpeakerEmbeddingOnnxEngine> {
             if (!modelFile.isFile || modelFile.length() < 1_000_000L) {
