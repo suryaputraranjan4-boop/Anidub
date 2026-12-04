@@ -95,6 +95,13 @@ bool read_wav_mono_float(const std::string & path,
         err = "Reference WAV file is too small (< 44 bytes).";
         return false;
     }
+    // Kotlin also enforces a 30-second reference window. Keep the native parser bounded
+    // independently because it duplicates the file into memory before decoding PCM.
+    constexpr std::streamsize MAX_REFERENCE_WAV_BYTES = 32 * 1024 * 1024;
+    if (file_size > MAX_REFERENCE_WAV_BYTES) {
+        err = "Reference WAV exceeds the 32 MiB safety limit (maximum supported reference duration is 30 seconds).";
+        return false;
+    }
     ifs.seekg(0, std::ios::beg);
     std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
     if (!ifs.read(reinterpret_cast<char *>(bytes.data()), file_size)) {
@@ -157,6 +164,10 @@ bool read_wav_mono_float(const std::string & path,
     }
 
     const size_t num_frames = data_size / frame_bytes;
+    if (num_frames > static_cast<size_t>(sample_rate) * 30u) {
+        err = "Reference WAV exceeds the 30-second maximum supported duration.";
+        return false;
+    }
     out_pcm.resize(num_frames);
 
     const uint8_t * ptr = bytes.data() + data_offset;
