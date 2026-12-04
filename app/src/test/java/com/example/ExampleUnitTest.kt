@@ -154,6 +154,14 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun verifyWeSpeakerRejectsFeatureWindowsShorterThanTheModelMinimum() {
+        assertEquals(false, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(198))
+        assertEquals(false, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(199))
+        assertEquals(true, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(200))
+        assertEquals(true, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(300))
+    }
+
+    @Test
     fun verifyWeSpeakerFrontendRejectsNon16kAudioWithoutResampling() {
         val input = ShortArray(8000) { 1000 }
         try {
