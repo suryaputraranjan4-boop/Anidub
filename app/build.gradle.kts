@@ -83,7 +83,6 @@ android {
   androidResources {
     noCompress += "gguf"
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
