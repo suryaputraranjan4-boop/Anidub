@@ -25,22 +25,32 @@ bool MiniCPMLM::init(const std::string & path, int n_gpu_layers) {
         return false;
     }
 
-    // Extract model dimensions
+    // Extract and validate model dimensions before any division or context allocation.
     n_embd    = llama_model_n_embd(model);
     n_layer   = llama_model_n_layer(model);
     n_head    = llama_model_n_head(model);
     n_kv_head = llama_model_n_head_kv(model);
-    head_dim  = n_embd / n_head;    // 2048 / 16 = 128
     vocab     = llama_model_get_vocab(model);
     n_vocab   = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    if (n_embd <= 0 || n_layer <= 0 || n_head <= 0 || n_kv_head <= 0 || n_vocab <= 0) {
+        LOG_ERR("Invalid MiniCPMLM dimensions (embd=%d, layers=%d, heads=%d, kv_heads=%d, vocab=%d)\n",
+                n_embd, n_layer, n_head, n_kv_head, n_vocab);
+        llama_model_free(model);
+        model = nullptr;
+        vocab = nullptr;
+        return false;
+    }
+    head_dim = n_embd / n_head;
 
     LOG_INF("MiniCPMLM: n_embd=%d, n_layer=%d, n_head=%d, n_kv_head=%d, head_dim=%d\n",
             n_embd, n_layer, n_head, n_kv_head, head_dim);
 
     // Create context
     struct llama_context_params cparams_local = llama_context_default_params();
-    cparams_local.n_ctx       = 32768;
-    cparams_local.n_batch     = 1024;
+    // A 32k KV cache consumes multiple GB on mobile. 4k covers the bounded
+    // reference-audio prefill plus generation while keeping native RAM practical.
+    cparams_local.n_ctx       = 4096;
+    cparams_local.n_batch     = 2048;
     cparams_local.embeddings  = true;
     cparams_local.offload_kqv = true;
     cparams = cparams_local;
@@ -58,12 +68,23 @@ bool MiniCPMLM::init(const std::string & path, int n_gpu_layers) {
 }
 
 bool MiniCPMLM::ensure_batch_size(int n_tokens, bool is_embd) {
+    if (!ctx || n_tokens <= 0 || n_tokens > static_cast<int>(cparams.n_batch)) {
+        LOG_ERR("ensure_batch_size: invalid token count %d (batch limit=%u)\n",
+                n_tokens, static_cast<unsigned int>(cparams.n_batch));
+        return false;
+    }
     if (n_tokens > batch_size_alloc) {
+        const int32_t embd_bytes = is_embd ? n_embd : 0;
+        struct llama_batch next = llama_batch_init(n_tokens, embd_bytes, 1);
+        if ((is_embd && !next.embd) || !next.pos || !next.n_seq_id || !next.seq_id || !next.logits) {
+            llama_batch_free(next);
+            LOG_ERR("ensure_batch_size: failed to allocate batch buffers for %d tokens\n", n_tokens);
+            return false;
+        }
         if (batch_size_alloc > 0) {
             llama_batch_free(batch);
         }
-        int32_t embd_bytes = is_embd ? n_embd : 0;
-        batch = llama_batch_init(n_tokens, embd_bytes, 1);
+        batch = next;
         batch_size_alloc = n_tokens;
     }
     batch.n_tokens = n_tokens;
@@ -71,7 +92,8 @@ bool MiniCPMLM::ensure_batch_size(int n_tokens, bool is_embd) {
 }
 
 bool MiniCPMLM::prefill(const float * embd, int n_tokens, int n_past) {
-    if (!ctx || !embd || n_tokens <= 0) {
+    if (!ctx || !embd || n_tokens <= 0 || n_past < 0 ||
+        static_cast<uint64_t>(n_past) + static_cast<uint64_t>(n_tokens) > cparams.n_ctx) {
         LOG_ERR("prefill: invalid args (ctx=%p, embd=%p, n_tokens=%d)\n",
                 (void *) ctx, (const void *) embd, n_tokens);
         return false;
@@ -107,8 +129,8 @@ bool MiniCPMLM::prefill(const float * embd, int n_tokens, int n_past) {
 }
 
 bool MiniCPMLM::decode_step(const float * embd, int n_past) {
-    if (!ctx || !embd) {
-        LOG_ERR("decode_step: invalid args\n");
+    if (!ctx || !embd || n_past < 0 || static_cast<uint64_t>(n_past) >= cparams.n_ctx) {
+        LOG_ERR("decode_step: invalid args or context position\n");
         return false;
     }
 
@@ -174,10 +196,13 @@ std::vector<float> MiniCPMLM::get_logits() const {
         return {};
     }
 
-    int vocab_size = n_vocab > 0 ? n_vocab : 73448;
+    if (n_vocab <= 0) {
+        LOG_ERR("get_logits: invalid vocabulary size\n");
+        return {};
+    }
 
-    std::vector<float> result(vocab_size);
-    memcpy(result.data(), logits, vocab_size * sizeof(float));
+    std::vector<float> result(static_cast<size_t>(n_vocab));
+    memcpy(result.data(), logits, result.size() * sizeof(float));
     return result;
 }
 
@@ -200,6 +225,7 @@ void MiniCPMLM::free() {
     if (batch_size_alloc > 0) {
         llama_batch_free(batch);
         batch_size_alloc = 0;
+        batch = {};
     }
     if (ctx) {
         llama_free(ctx);
