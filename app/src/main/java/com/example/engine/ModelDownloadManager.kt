@@ -772,6 +772,9 @@ class ModelDownloadManager(
     private suspend fun verifyModelRuntimeLoad(modelId: String, modelDir: File): Result<String> {
         return when (modelId) {
             "silero_vad_onnx" -> SileroVadOnnxEngine.verifyModelLoadable(File(modelDir, "onnx/model.onnx"))
+            VerifiedModelCatalog.WESPEAKER_MODEL_ID -> WeSpeakerEmbeddingOnnxEngine.verifyModelLoadable(
+                File(modelDir, VerifiedModelCatalog.WESPEAKER_MODEL_FILENAME)
+            )
             VerifiedModelCatalog.VOXCPM2_MODEL_ID -> {
                 val engine = voxCpm2Engine ?: VoxCpm2TtsEngine(context)
                 engine.verifyModelLoadable(
