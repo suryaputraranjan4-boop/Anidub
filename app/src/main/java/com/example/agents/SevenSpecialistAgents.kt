@@ -1094,6 +1094,9 @@ class SevenSpecialistAgentsCoordinator(
         }
         val existingNamesByLabel = savedProjectSpeakers.associate { it.speakerLabel to it.characterName }
         val existingConsentByLabel = savedProjectSpeakers.associate { it.speakerLabel to it.rightsConsentConfirmed }
+        val savedEmbeddingByLabel = savedSpeakerEmbeddings.associate { (speaker, embedding) ->
+            speaker.speakerLabel to embedding
+        }
 
         data class DiscoveredCluster(
             var label: String,
@@ -1212,7 +1215,17 @@ class SevenSpecialistAgentsCoordinator(
                     characterName = defaultCharName,
                     featuresList = mutableListOf(acoustic),
                     similarityScores = mutableListOf(),
-                    centroidEmbedding = acoustic.embedding,
+                    // Preserve cross-episode identity information instead of replacing the
+                    // saved profile centroid with the first clip from the current episode.
+                    centroidEmbedding = savedMatch?.let { matched ->
+                        savedEmbeddingByLabel[matched.speakerLabel]?.let { savedEmbedding ->
+                            AudioDspEngine.mergeNormalizedEmbeddingCentroid(
+                                currentCentroid = savedEmbedding,
+                                nextEmbedding = acoustic.embedding,
+                                currentSampleCount = 1
+                            )
+                        }
+                    } ?: acoustic.embedding,
                     representativeSlicePath = dlg.originalAudioSlicePath,
                     matchedSavedProfile = savedMatch
                 )
