@@ -1223,13 +1223,13 @@ class SevenSpecialistAgentsCoordinator(
                             AudioDspEngine.mergeNormalizedEmbeddingCentroid(
                                 currentCentroid = savedEmbedding,
                                 nextEmbedding = acoustic.embedding,
-                                currentSampleCount = 1
+                                currentSampleCount = matched.dialogueCount.coerceAtLeast(1)
                             )
                         }
                     } ?: acoustic.embedding,
                     centroidSampleCount = if (savedMatch != null &&
                         savedEmbeddingByLabel.containsKey(savedMatch.speakerLabel)
-                    ) 2 else 1,
+                    ) savedMatch.dialogueCount.coerceAtLeast(1) + 1 else 1,
                     representativeSlicePath = dlg.originalAudioSlicePath,
                     matchedSavedProfile = savedMatch
                 )
@@ -1328,7 +1328,7 @@ class SevenSpecialistAgentsCoordinator(
         }
         val errNote = when (stageStatus) {
             StageStatus.COMPLETED -> null
-            StageStatus.PARTIAL -> "$unidentifiedSliceCount of ${updatedDialogues.size} dialogue slice(s) were silent/unvoiced and marked UNIDENTIFIED. Assign speakers manually before Stage 8."
+            StageStatus.PARTIAL -> "$unidentifiedSliceCount of ${updatedDialogues.size} dialogue slice(s) were silent/unvoiced and marked UNIDENTIFIED. Translation can continue; map speakers before voice generation where needed."
             else -> "0 speakers could be identified from dialogue audio slices. Check vocal audio quality or assign speakers manually."
         }
 
