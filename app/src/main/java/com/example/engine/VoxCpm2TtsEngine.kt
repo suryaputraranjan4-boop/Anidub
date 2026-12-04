@@ -138,7 +138,7 @@ class VoxCpm2TtsEngine(private val context: Context) {
     private fun checkMemoryHeadroom(): Result<Unit> {
         return try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                ?: return Result.success(Unit)
+                ?: return Result.failure(IllegalStateException("Android memory information is unavailable; refusing to load the multi-gigabyte VoxCPM2 model without a RAM check."))
             val info = ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
             val availMb = info.availMem / (1024L * 1024L)
@@ -153,8 +153,10 @@ class VoxCpm2TtsEngine(private val context: Context) {
                 )
             }
             Result.success(Unit)
-        } catch (_: Exception) {
-            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(
+                "Unable to verify free RAM before loading VoxCPM2: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            ))
         }
     }
 
@@ -684,8 +686,9 @@ class VoxCpm2TtsEngine(private val context: Context) {
     }
 
     companion object {
-        // Require at least 1.8 GB available RAM before loading ~2.83 GB GGUF weights (mmap-backed)
-        private const val MIN_AVAILABLE_RAM_BYTES = 1_800L * 1024L * 1024L
+        // Reserve enough free RAM for the ~2.83 GiB weights, bounded 4k KV cache and runtime
+        // scratch buffers. A smaller threshold risks process death/OOM on an 8 GB phone.
+        private const val MIN_AVAILABLE_RAM_BYTES = 3_500L * 1024L * 1024L
 
         /**
          * Strict consent-gated voice cloning decision.
