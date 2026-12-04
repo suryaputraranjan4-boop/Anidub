@@ -1081,9 +1081,44 @@ class SevenSpecialistAgentsCoordinator(
             throw IllegalStateException(msg)
         }
 
-        // Strictly project-isolated speaker profiles for cross-episode & rerun continuity
-        val savedProjectSpeakers = dao.getSpeakersForProjectOnce(episode.projectId)
-            .distinctBy { it.speakerLabel }
+        // Strictly project-isolated speaker profiles for cross-episode & rerun continuity.
+        // One row exists per speaker per episode, so selecting distinctBy(label) would discard
+        // all but an arbitrary episode's voice embedding. Aggregate every saved episode instead.
+        val allSavedProfiles = dao.getSpeakersForProjectOnce(episode.projectId)
+        val savedProjectSpeakers = allSavedProfiles.groupBy { it.speakerLabel }.mapNotNull { (_, profiles) ->
+            val latest = profiles.maxByOrNull { it.episodeId } ?: return@mapNotNull null
+            val vectors = profiles.mapNotNull { profile ->
+                val vector = parseEmbeddingJson(profile.speakerEmbeddingJson)
+                if (vector.isNotEmpty()) profile to vector else null
+            }
+            val compatibleVectors = vectors.filter { it.second.size == vectors.firstOrNull()?.second?.size }
+            val mergedEmbedding = if (compatibleVectors.isNotEmpty()) {
+                val dimensions = compatibleVectors.first().second.size
+                val sums = DoubleArray(dimensions)
+                var totalWeight = 0.0
+                compatibleVectors.forEach { (profile, vector) ->
+                    val weight = profile.dialogueCount.coerceAtLeast(1).toDouble()
+                    for (i in 0 until dimensions) sums[i] += vector[i] * weight
+                    totalWeight += weight
+                }
+                val average = FloatArray(dimensions) { (sums[it] / totalWeight).toFloat() }
+                val norm = kotlin.math.sqrt(average.sumOf { it.toDouble() * it.toDouble() }).toFloat()
+                    .coerceAtLeast(1e-8f)
+                FloatArray(dimensions) { average[it] / norm }
+            } else FloatArray(0)
+            val voicedProfiles = profiles.filter { it.f0MeanHz > 0f && it.dialogueCount > 0 }
+            val f0Weight = voicedProfiles.sumOf { it.dialogueCount.coerceAtLeast(1).toDouble() }
+            val weightedF0 = if (f0Weight > 0.0) {
+                voicedProfiles.sumOf { it.f0MeanHz.toDouble() * it.dialogueCount.coerceAtLeast(1) } / f0Weight
+            } else latest.f0MeanHz.toDouble()
+            latest.copy(
+                speakerEmbeddingJson = if (mergedEmbedding.isNotEmpty()) {
+                    mergedEmbedding.joinToString(prefix = "[", postfix = "]") { "%.6f".format(java.util.Locale.US, it) }
+                } else latest.speakerEmbeddingJson,
+                f0MeanHz = weightedF0.toFloat(),
+                dialogueCount = profiles.sumOf { it.dialogueCount.coerceAtLeast(0) }
+            )
+        }
         val savedSpeakerEmbeddings = savedProjectSpeakers.mapNotNull { sp ->
             val emb = parseEmbeddingJson(sp.speakerEmbeddingJson)
             if (emb.isNotEmpty()) sp to emb else null
