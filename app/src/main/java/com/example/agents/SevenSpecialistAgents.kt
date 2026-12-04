@@ -27,6 +27,8 @@ import com.example.engine.SileroVadOnnxEngine
 import com.example.engine.SubtitleGenerator
 import com.example.engine.SynthesizedDialogueResult
 import com.example.engine.VoxCpm2TtsEngine
+import com.example.engine.VerifiedModelCatalog
+import com.example.engine.WeSpeakerEmbeddingOnnxEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1091,7 +1093,14 @@ class SevenSpecialistAgentsCoordinator(
                 val vector = parseEmbeddingJson(profile.speakerEmbeddingJson)
                 if (vector.isNotEmpty()) profile to vector else null
             }
-            val compatibleVectors = vectors.filter { it.second.size == vectors.firstOrNull()?.second?.size }
+            // Prefer the new 256-D neural representation when present. Never average it with
+            // the legacy 16-D handcrafted vectors stored by older app versions.
+            val targetEmbeddingDimension = if (vectors.any { it.second.size == 256 }) {
+                256
+            } else {
+                vectors.firstOrNull()?.second?.size ?: 0
+            }
+            val compatibleVectors = vectors.filter { it.second.size == targetEmbeddingDimension }
             val mergedEmbedding = if (compatibleVectors.isNotEmpty()) {
                 val dimensions = compatibleVectors.first().second.size
                 val sums = DoubleArray(dimensions)
@@ -1158,8 +1167,9 @@ class SevenSpecialistAgentsCoordinator(
                 val sim = AudioDspEngine.computeCosineSimilarity(embedding, savedEmb)
                 val combined = if (f0MeanHz > 0f && saved.f0MeanHz > 0f) {
                     val f0DiffRatio = abs(f0MeanHz - saved.f0MeanHz) / saved.f0MeanHz.coerceAtLeast(80f)
-                    if (f0DiffRatio >= 0.18f) continue
-                    sim * 0.70f + (1f - f0DiffRatio.coerceIn(0f, 1f)) * 0.30f
+                    // Pitch is affected by emotion and vocal effort; never hard-reject a
+                    // strong speaker embedding just because a character is shouting.
+                    sim * 0.90f + (1f - f0DiffRatio.coerceIn(0f, 1f)) * 0.10f
                 } else {
                     sim
                 }
@@ -1180,12 +1190,37 @@ class SevenSpecialistAgentsCoordinator(
         val knownAssignments = mutableListOf<Pair<DialogueSegmentEntity, DiscoveredCluster>>()
         val fallbackSlices = mutableListOf<Pair<DialogueSegmentEntity, AcousticVoiceFeatures?>>()
         val fallbackCountsBySpeaker = mutableMapOf<String, Int>()
+        val speakerModelFile = File(
+            context.filesDir,
+            "verified_models/${VerifiedModelCatalog.WESPEAKER_MODEL_ID}/${VerifiedModelCatalog.WESPEAKER_MODEL_FILENAME}"
+        )
+        val speakerModelOpenResult = if (speakerModelFile.isFile) {
+            WeSpeakerEmbeddingOnnxEngine.open(speakerModelFile)
+        } else null
+        val weSpeakerEngine = speakerModelOpenResult?.getOrNull()
+        var neuralEmbeddingSuccessCount = 0
+        var neuralEmbeddingFailureCount = 0
 
+        try {
         for (dlg in dialogues) {
             val sliceFile = File(dlg.originalAudioSlicePath)
             val strictWav = AudioDspEngine.validateAudioFileStrict(sliceFile)
             val pcm = if (strictWav.isSuccess) AudioDspEngine.readWavFile(sliceFile) else null
-            val acoustic = if (pcm != null && pcm.samples.isNotEmpty()) AudioDspEngine.analyzeVoiceSegment(pcm) else null
+            val acousticBase = if (pcm != null && pcm.samples.isNotEmpty()) {
+                AudioDspEngine.analyzeVoiceSegment(pcm)
+            } else null
+            val acoustic = if (weSpeakerEngine != null && acousticBase != null && pcm != null) {
+                val neuralResult = weSpeakerEngine.extractEmbedding(pcm)
+                if (neuralResult.isSuccess) {
+                    neuralEmbeddingSuccessCount++
+                    acousticBase.copy(embedding = neuralResult.getOrThrow())
+                } else {
+                    neuralEmbeddingFailureCount++
+                    null
+                }
+            } else {
+                acousticBase
+            }
             // Source dialogue clips can be much quieter than final synthesized speech.
             // Use a source-analysis threshold separate from the stricter export/QC threshold.
             val hasUsableVoice = strictWav.isSuccess &&
@@ -1209,8 +1244,7 @@ class SevenSpecialistAgentsCoordinator(
                 val combinedScore = if (acoustic.f0MeanHz > 0f && voicedF0s.isNotEmpty()) {
                     val clusterMeanF0 = voicedF0s.average().toFloat()
                     val f0DiffRatio = abs(acoustic.f0MeanHz - clusterMeanF0) / clusterMeanF0.coerceAtLeast(80f)
-                    if (f0DiffRatio >= 0.16f) continue
-                    embSim * 0.65f + (1f - f0DiffRatio.coerceIn(0f, 1f)) * 0.35f
+                    embSim * 0.90f + (1f - f0DiffRatio.coerceIn(0f, 1f)) * 0.10f
                 } else {
                     embSim
                 }
@@ -1220,7 +1254,8 @@ class SevenSpecialistAgentsCoordinator(
                 }
             }
 
-            val matchedExisting = bestCluster != null && bestScore >= 0.84f
+            val clusterThreshold = if (acoustic.embedding.size >= 128) 0.72f else 0.84f
+            val matchedExisting = bestCluster != null && bestScore >= clusterThreshold
             val assignedCluster = if (matchedExisting) {
                 val target = bestCluster!!
                 target.centroidEmbedding = AudioDspEngine.mergeNormalizedEmbeddingCentroid(
@@ -1285,6 +1320,9 @@ class SevenSpecialistAgentsCoordinator(
                     errorNote = null
                 )
             )
+        }
+        } finally {
+            weSpeakerEngine?.close()
         }
 
         if (fallbackSlices.isNotEmpty() && clusters.isEmpty()) {
@@ -1395,7 +1433,11 @@ class SevenSpecialistAgentsCoordinator(
                 dialogueCount = count + (fallbackCountsBySpeaker[cluster.label] ?: 0),
                 voiceConsistencyScore = avgSim,
                 characterId = charId,
-                visualIdentityNote = "Audio-Only On-Device Acoustic F0 & Spectral Clustering (Non-Neural; No visual/gender assumptions)$continuityTag",
+                visualIdentityNote = if (neuralEmbeddingSuccessCount > 0) {
+                    "Audio-Only WeSpeaker ResNet-34 ONNX 256-D embedding + acoustic prosody (VoxCeleb-trained; Japanese anime performance unverified)$continuityTag"
+                } else {
+                    "Audio-Only On-Device Acoustic F0 & Spectral Clustering (Non-Neural Fallback; No visual/gender assumptions)$continuityTag"
+                },
                 profileConfidence = avgSim
             )
         }
@@ -1405,17 +1447,31 @@ class SevenSpecialistAgentsCoordinator(
         val fallbackCount = fallbackSlices.size
         val assignedCount = updatedDialogues.size
         val stageStatus = if (speakerEntities.isNotEmpty() && assignedCount > 0) StageStatus.COMPLETED else StageStatus.FAILED
-        val errNote = if (fallbackCount > 0) {
-            "$fallbackCount line(s) used the nearest voiced speaker as a low-confidence fallback. Confidence remains unmeasured."
-        } else null
+        val stageNotes = mutableListOf<String>()
+        if (fallbackCount > 0) {
+            stageNotes.add("$fallbackCount line(s) used the nearest voiced speaker as a low-confidence fallback. Confidence remains unmeasured.")
+        }
+        if (neuralEmbeddingFailureCount > 0) {
+            stageNotes.add("$neuralEmbeddingFailureCount clip(s) could not produce a WeSpeaker embedding and were assigned by the low-confidence fallback.")
+        }
+        if (neuralEmbeddingSuccessCount == 0 && speakerModelOpenResult?.isFailure == true) {
+            stageNotes.add("WeSpeaker initialization failed: ${speakerModelOpenResult.exceptionOrNull()?.localizedMessage}. Handcrafted acoustic features were used.")
+        } else if (neuralEmbeddingSuccessCount == 0 && weSpeakerEngine == null) {
+            stageNotes.add("WeSpeaker is not installed; handcrafted acoustic features were used.")
+        }
+        val errNote = stageNotes.takeIf { it.isNotEmpty() }?.joinToString(" ")
 
         recordAgentJob(
             episodeId = episode.id,
             agentNumber = 3,
             stageNumber = 6,
-            agentName = "Agent 3 — Acoustic Speaker Analysis (Non-Neural)",
+            agentName = "Agent 3 — Audio Speaker Analysis",
             operation = "Clustered ${speakerEntities.size} speaker(s): $acousticallyProfiledCount acoustically profiled, $fallbackCount low-confidence fallback(s)",
-            modelUsed = "On-Device Acoustic F0 & Spectral Clustering (Non-Neural)",
+            modelUsed = if (neuralEmbeddingSuccessCount > 0) {
+                "WeSpeaker VoxCeleb ResNet-34 ONNX (256-D) + acoustic prosody"
+            } else {
+                "On-Device Acoustic F0 & Spectral Clustering (Non-Neural Fallback)"
+            },
             runtimeMode = "ON_DEVICE_ANDROID",
             inputSummary = "${updatedDialogues.size} vocal dialogue slices",
             outputSummary = if (speakerEntities.isNotEmpty()) {
