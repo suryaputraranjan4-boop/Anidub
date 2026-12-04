@@ -109,6 +109,33 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun verifyExtractorFlagsAreMappedToCodecFlags() {
+        assertEquals(
+            android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME,
+            AudioDspEngine.mapExtractorSampleFlagsToCodecBufferFlags(android.media.MediaExtractor.SAMPLE_FLAG_SYNC)
+        )
+        assertEquals(0, AudioDspEngine.mapExtractorSampleFlagsToCodecBufferFlags(0))
+        try {
+            AudioDspEngine.mapExtractorSampleFlagsToCodecBufferFlags(android.media.MediaExtractor.SAMPLE_FLAG_ENCRYPTED)
+            throw AssertionError("Encrypted source samples must be rejected for ordinary MP4 remuxing.")
+        } catch (_: IllegalArgumentException) {
+            // Expected: encrypted packets cannot be muxed as unencrypted video samples.
+        }
+    }
+
+    @Test
+    fun verifyResidualStemsExactlyReconstructPcmMaster() {
+        val sourceSamples = listOf(-32768, -30000, -1000, 0, 1000, 30000, 32767)
+        val candidateSamples = listOf(-32768, -12000, -1, 0, 1, 12000, 32767)
+        for (source in sourceSamples) {
+            for (candidate in candidateSamples) {
+                val (vocal, background) = AudioDspEngine.complementarySamplePair(source, candidate)
+                assertEquals(source, vocal.toInt() + background.toInt())
+            }
+        }
+    }
+
+    @Test
     fun verifySpeakerEmbeddingCentroidUpdatesWithEveryMatchedDialogue() {
         val first = floatArrayOf(1f, 0f, 0f)
         val second = floatArrayOf(0f, 1f, 0f)
