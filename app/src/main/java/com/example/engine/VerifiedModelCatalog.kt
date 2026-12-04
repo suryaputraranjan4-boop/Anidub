@@ -39,8 +39,8 @@ data class ModelArtifactDiskStatus(
  * - Zero fake KB downloads, zero duplicate model entries.
  * - Accurately distinguishes:
  *   1. On-Device Native GGUF (`LLAMA_CPP_OMNI_GGUF`): VoxCPM2 (2 verified GGUF files totaling 2.83 GB, verified via SHA-256 AND genuine native `VoxCPM2Runtime::init()` load check before marking `READY`).
- *   2. On-Device Neural ONNX (`ONNX_RUNTIME_COMPATIBLE`): Silero VAD ONNX (verified via SHA-256 AND live `OrtSession` load check before marking `READY`).
- *   3. Built-in Android Local (`ANDROID_LOCAL`): Non-neural bandpass/residual DSP separator, non-neural F0/spectral acoustic clustering, and MediaCodec/MediaMuxer PCM mixer.
+ *   2. On-Device Neural ONNX (`ONNX_RUNTIME_COMPATIBLE`): Silero VAD and WeSpeaker VoxCeleb ResNet-34 embeddings (verified via SHA-256 AND live ONNX inference before `READY`).
+ *   3. Built-in Android Local (`ANDROID_LOCAL`): Non-neural bandpass/residual DSP separator, non-neural prosody features, and MediaCodec/MediaMuxer PCM mixer.
  *   4. Direct Gemini API (`DIRECT_GEMINI_API`): Online REST API using user's configured API key for Japanese->Mixed-Script translation, sentence splitting, review, and optional multimodal audio transcription.
  *   5. Unsupported Desktop PyTorch Models (`UNSUPPORTED_ON_ANDROID`): Whisper Large V3 Turbo, WhisperX Forced Alignment Pipeline, HTDemucs, and pyannote Speaker Diarization 3.1.
  */
@@ -101,6 +101,7 @@ object VerifiedModelCatalog {
     fun providerForModel(modelId: String): String = when (modelId) {
         VOXCPM2_MODEL_ID -> "OpenBMB / tc-mb (VoxCPM2 Official GGUF)"
         "silero_vad_onnx" -> "Silero Team / ONNX Community"
+        WESPEAKER_MODEL_ID -> "diarizeapp / WeSpeaker VoxCeleb ResNet-34 ONNX"
         "direct_gemini_api" -> "Google AI Studio (Direct Gemini REST API)"
         "android_local_dsp_separator" -> "Built-in Android Kotlin DSP (Non-Neural)"
         "android_local_acoustic_dsp" -> "Built-in Android Kotlin DSP (Non-Neural)"
