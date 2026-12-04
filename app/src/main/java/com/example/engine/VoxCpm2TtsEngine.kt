@@ -742,7 +742,9 @@ class VoxCpm2TtsEngine(private val context: Context) {
         }
 
         internal fun computeMaxDecodeSteps(targetDurationMs: Long, textLength: Int): Int {
-            // VoxCPM2 operates at ~12.5 Hz (80 ms per latent step). Allow headroom for speech pacing.
+            // VoxCPM2's nominal LM rate is 6.25 Hz (~160 ms per latent patch).
+            // The 18 steps/sec budget is deliberately more generous than nominal to allow
+            // for text conditioning, pacing variance, and generation headroom.
             val fromDuration = ((targetDurationMs.coerceAtLeast(800L) / 1000.0) * 18.0 + 40.0).toInt()
             val fromText = (textLength * 1.4 + 35.0).toInt()
             return maxOf(fromDuration, fromText).coerceIn(45, 320)

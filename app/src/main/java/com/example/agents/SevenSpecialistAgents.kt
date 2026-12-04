@@ -168,9 +168,7 @@ class SevenSpecialistAgentsCoordinator(
                 val dialogues = dao.getDialoguesChronologicalOnce(episode.id)
                 when {
                     dialogues.isEmpty() -> "Stage 8 blocked: No dialogues exist to translate. Complete Stages 4–7 first."
-                    dialogues.none { it.japaneseText.isNotBlank() } -> "Stage 8 blocked: All dialogues have blank Japanese text. Complete Stage 4 or enter Japanese lines in Transcript."
-                    dialogues.any { it.speakerLabel.isBlank() || it.speakerLabel.equals("UNIDENTIFIED", true) || it.speakerLabel == "?" } ->
-                        "Stage 8 blocked: One or more dialogues have UNIDENTIFIED speakers. Assign speakers in Stage 6/7 or Transcript first."
+                    dialogues.none { it.japaneseText.isNotBlank() } -> "Stage 8 blocked: All dialogues have blank Japanese text. Complete Stage 4 or enter segments manually."
                     else -> null
                 }
             }
@@ -1193,6 +1191,12 @@ class SevenSpecialistAgentsCoordinator(
             val matchedExisting = bestCluster != null && bestScore >= 0.84f
             val assignedCluster = if (matchedExisting) {
                 val target = bestCluster!!
+                val previousSampleCount = target.featuresList.size
+                target.centroidEmbedding = AudioDspEngine.mergeNormalizedEmbeddingCentroid(
+                    currentCentroid = target.centroidEmbedding,
+                    nextEmbedding = acoustic.embedding,
+                    currentSampleCount = previousSampleCount
+                )
                 target.featuresList.add(acoustic)
                 target.similarityScores.add(bestScore)
                 target

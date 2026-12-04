@@ -11,7 +11,6 @@ on:
       - '*.gradle.kts'
       - 'gradle.properties'
       - 'gradle/libs.versions.toml'
-      - '.env.example'
       - '.github/workflows/build-apk.yml'
 
 permissions:
@@ -68,6 +67,12 @@ jobs:
               -validity 10000
           fi
           test -s debug.keystore
+
+      - name: Run unit tests
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: Run Android lint
+        run: gradle --no-daemon --stacktrace :app:lintDebug
 
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace :app:assembleDebug

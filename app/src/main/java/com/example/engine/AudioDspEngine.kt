@@ -1389,11 +1389,9 @@ object AudioDspEngine {
         val f0Std = if (f0Values.size > 1) sqrt(max(0f, f0Variance)) else 0f
 
         val meanZcr = if (zcrValues.isNotEmpty()) zcrValues.average().toFloat() else 0f
-        val spectralCentroid = if (hasVoicedPitch) {
-            (f0Mean * 4.8f + meanZcr * 0.65f).coerceIn(300f, 4500f)
-        } else {
-            meanZcr.coerceIn(0f, 4500f)
-        }
+        // Measure the actual magnitude spectrum; pitch and zero-crossing rate are not a
+        // substitute for spectral centroid and can mislabel breathy/noisy voices.
+        val spectralCentroid = computeSpectralCentroidHz(samples, sr)
 
         var syllablePeaks = 0
         val meanEnergy = if (energyEnvelope.isNotEmpty()) energyEnvelope.average().toFloat() else 0f
@@ -1484,6 +1482,65 @@ object AudioDspEngine {
             peakDbfs = peakDbfs,
             rmsDbfs = rmsDbfs
         )
+    }
+
+    /**
+     * Magnitude-spectrum centroid from a Hann-windowed DFT of a centered 256-sample frame.
+     * Returns 0 for invalid or effectively silent input.
+     */
+    internal fun computeSpectralCentroidHz(samples: ShortArray, sampleRateHz: Int): Float {
+        if (sampleRateHz <= 0 || samples.size < 64) return 0f
+        val frameSize = Integer.highestOneBit(min(samples.size, 256))
+        if (frameSize < 64) return 0f
+
+        val frameStart = (samples.size - frameSize) / 2
+        var weightedMagnitude = 0.0
+        var totalMagnitude = 0.0
+        val halfFrame = frameSize / 2
+
+        for (bin in 1..halfFrame) {
+            var real = 0.0
+            var imaginary = 0.0
+            for (i in 0 until frameSize) {
+                val window = if (frameSize == 1) 1.0 else
+                    0.5 - 0.5 * cos((2.0 * PI * i) / (frameSize - 1))
+                val sample = samples[frameStart + i].toDouble() / 32768.0 * window
+                val angle = (2.0 * PI * bin * i) / frameSize
+                real += sample * cos(angle)
+                imaginary -= sample * sin(angle)
+            }
+            val magnitude = sqrt(real * real + imaginary * imaginary)
+            totalMagnitude += magnitude
+            weightedMagnitude += (bin.toDouble() * sampleRateHz / frameSize) * magnitude
+        }
+
+        if (totalMagnitude <= 1e-9) return 0f
+        return (weightedMagnitude / totalMagnitude).toFloat().coerceIn(0f, sampleRateHz / 2f)
+    }
+
+    /**
+     * Update a unit-normalized running speaker centroid using the number of samples
+     * already represented by the current centroid.
+     */
+    internal fun mergeNormalizedEmbeddingCentroid(
+        currentCentroid: FloatArray,
+        nextEmbedding: FloatArray,
+        currentSampleCount: Int
+    ): FloatArray {
+        if (nextEmbedding.isEmpty()) return currentCentroid.copyOf()
+        if (currentCentroid.isEmpty() || currentCentroid.size != nextEmbedding.size || currentSampleCount <= 0) {
+            val norm = sqrt(nextEmbedding.sumOf { it.toDouble() * it.toDouble() }).toFloat()
+                .coerceAtLeast(1e-8f)
+            return FloatArray(nextEmbedding.size) { nextEmbedding[it] / norm }
+        }
+
+        val divisor = currentSampleCount + 1f
+        val merged = FloatArray(currentCentroid.size) { index ->
+            (currentCentroid[index] * currentSampleCount + nextEmbedding[index]) / divisor
+        }
+        val norm = sqrt(merged.sumOf { it.toDouble() * it.toDouble() }).toFloat()
+            .coerceAtLeast(1e-8f)
+        return FloatArray(merged.size) { merged[it] / norm }
     }
 
     fun computeCosineSimilarity(a: FloatArray, b: FloatArray): Float {

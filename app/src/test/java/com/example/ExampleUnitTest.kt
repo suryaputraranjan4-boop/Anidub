@@ -89,6 +89,40 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun verifySpectralCentroidUsesTheActualSpectrum() {
+        val sampleRate = 24000
+        val lowTone = ShortArray(sampleRate) { i ->
+            (sin(2.0 * PI * 120.0 * i / sampleRate) * 18000).toInt().toShort()
+        }
+        val highTone = ShortArray(sampleRate) { i ->
+            (sin(2.0 * PI * 2000.0 * i / sampleRate) * 18000).toInt().toShort()
+        }
+
+        val lowCentroid = AudioDspEngine.computeSpectralCentroidHz(lowTone, sampleRate)
+        val highCentroid = AudioDspEngine.computeSpectralCentroidHz(highTone, sampleRate)
+
+        assertTrue("Centroid should be positive for a real tone", lowCentroid > 0f)
+        assertTrue(
+            "A 2 kHz tone should have a higher centroid than a 120 Hz tone: low=$lowCentroid high=$highCentroid",
+            highCentroid > lowCentroid * 5f
+        )
+    }
+
+    @Test
+    fun verifySpeakerEmbeddingCentroidUpdatesWithEveryMatchedDialogue() {
+        val first = floatArrayOf(1f, 0f, 0f)
+        val second = floatArrayOf(0f, 1f, 0f)
+        val third = floatArrayOf(0f, 0f, 1f)
+
+        val afterSecond = AudioDspEngine.mergeNormalizedEmbeddingCentroid(first, second, 1)
+        val afterThird = AudioDspEngine.mergeNormalizedEmbeddingCentroid(afterSecond, third, 2)
+
+        assertTrue(afterSecond[0] > 0f && afterSecond[1] > 0f)
+        assertEquals(1f, kotlin.math.sqrt(afterThird.sumOf { it * it }), 0.0001f)
+        assertTrue(afterThird[0] > 0f && afterThird[1] > 0f && afterThird[2] > 0f)
+    }
+
+    @Test
     fun verifyAndroidOnlyModelCatalogHonestyAndExactSizes() {
         val catalog = com.example.engine.VerifiedModelCatalog.buildVerifiedModelCatalog()
         assertEquals(
