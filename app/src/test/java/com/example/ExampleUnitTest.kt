@@ -159,6 +159,8 @@ class ExampleUnitTest {
         assertEquals(false, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(199))
         assertEquals(true, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(200))
         assertEquals(true, WeSpeakerEmbeddingOnnxEngine.hasMinimumInferenceFrames(300))
+        assertEquals(false, WeSpeakerEmbeddingOnnxEngine.hasMinimumAudioDuration(2_019L))
+        assertEquals(true, WeSpeakerEmbeddingOnnxEngine.hasMinimumAudioDuration(2_020L))
     }
 
     @Test

@@ -1201,6 +1201,7 @@ class SevenSpecialistAgentsCoordinator(
         val weSpeakerEngine = speakerModelOpenResult?.getOrNull()
         var neuralEmbeddingSuccessCount = 0
         var neuralEmbeddingFailureCount = 0
+        var neuralShortClipFallbackCount = 0
 
         try {
         for (dlg in dialogues) {
@@ -1211,16 +1212,22 @@ class SevenSpecialistAgentsCoordinator(
                 AudioDspEngine.analyzeVoiceSegment(pcm)
             } else null
             val acoustic = if (weSpeakerEngine != null && acousticBase != null && pcm != null) {
-                val neuralResult = weSpeakerEngine.extractEmbedding(pcm)
-                if (neuralResult.isSuccess) {
-                    neuralEmbeddingSuccessCount++
-                    acousticBase.copy(embedding = neuralResult.getOrThrow())
-                } else {
-                    neuralEmbeddingFailureCount++
-                    // Keep usable handcrafted acoustics if one neural inference fails.
-                    // This clip will be clustered with the 16-D fallback space, never compared
-                    // against a 256-D WeSpeaker centroid.
+                if (!WeSpeakerEmbeddingOnnxEngine.hasMinimumAudioDuration(pcm.durationMs)) {
+                    // Short dialogue is not a model failure: the official 200-frame input window
+                    // needs about 2.02 seconds. Preserve this line in the acoustic fallback space.
+                    neuralShortClipFallbackCount++
                     acousticBase
+                } else {
+                    val neuralResult = weSpeakerEngine.extractEmbedding(pcm)
+                    if (neuralResult.isSuccess) {
+                        neuralEmbeddingSuccessCount++
+                        acousticBase.copy(embedding = neuralResult.getOrThrow())
+                    } else {
+                        neuralEmbeddingFailureCount++
+                        // Keep usable handcrafted acoustics if a valid-length neural inference fails.
+                        // This clip is clustered in the 16-D fallback space, not mixed into a 256-D centroid.
+                        acousticBase
+                    }
                 }
             } else {
                 acousticBase
@@ -1442,10 +1449,10 @@ class SevenSpecialistAgentsCoordinator(
                 characterId = charId,
                 visualIdentityNote = if (isGenericFallback) {
                     "UNMEASURED_GENERIC_FALLBACK: standalone synthetic voice only; no character identity or reference audio was inferred."
-                } else if (neuralEmbeddingSuccessCount > 0) {
+                } else if (cluster.centroidEmbedding.size >= 128) {
                     "Audio-Only WeSpeaker ResNet-34 ONNX 256-D embedding + acoustic prosody (VoxCeleb-trained; Japanese anime performance unverified)$continuityTag"
                 } else {
-                    "Audio-Only On-Device Acoustic F0 & Spectral Clustering (Non-Neural Fallback; No visual/gender assumptions)$continuityTag"
+                    "Audio-Only On-Device Acoustic F0 & Spectral Clustering (16-D Non-Neural Fallback; No visual/gender assumptions)$continuityTag"
                 },
                 profileConfidence = avgSim
             )
@@ -1460,8 +1467,11 @@ class SevenSpecialistAgentsCoordinator(
         if (fallbackCount > 0) {
             stageNotes.add("$fallbackCount line(s) were routed to a separate generic standalone voice because speaker identity could not be measured.")
         }
+        if (neuralShortClipFallbackCount > 0) {
+            stageNotes.add("$neuralShortClipFallbackCount short clip(s) were below WeSpeaker's ~2.02-second input minimum and used acoustic fallback features.")
+        }
         if (neuralEmbeddingFailureCount > 0) {
-            stageNotes.add("$neuralEmbeddingFailureCount clip(s) could not produce a WeSpeaker embedding; usable clips retained acoustic fallback features.")
+            stageNotes.add("$neuralEmbeddingFailureCount valid-length clip(s) failed WeSpeaker inference and retained acoustic fallback features.")
         }
         if (neuralEmbeddingSuccessCount == 0 && speakerModelOpenResult?.isFailure == true) {
             stageNotes.add("WeSpeaker initialization failed: ${speakerModelOpenResult.exceptionOrNull()?.localizedMessage}. Handcrafted acoustic features were used.")

@@ -129,12 +129,16 @@ class WeSpeakerEmbeddingOnnxEngine private constructor(
         private const val FFT_SIZE = 512
         private const val MEL_BINS = 80
         private const val FIXED_FRAMES = 200
+        internal const val MINIMUM_AUDIO_DURATION_MS = 2_020L
         private const val WINDOW_HOP_FRAMES = 100
         private const val EMBEDDING_DIM = 256
         private const val PREEMPHASIS = 0.97
         private const val LOG_FLOOR = 1e-10
 
         internal fun hasMinimumInferenceFrames(frameCount: Int): Boolean = frameCount >= FIXED_FRAMES
+
+        internal fun hasMinimumAudioDuration(durationMs: Long): Boolean =
+            durationMs >= MINIMUM_AUDIO_DURATION_MS
 
         fun open(modelFile: File): Result<WeSpeakerEmbeddingOnnxEngine> {
             if (!modelFile.isFile || modelFile.length() < 1_000_000L) {
