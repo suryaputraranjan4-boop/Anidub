@@ -550,6 +550,25 @@ class VoxCpm2TtsEngine(private val context: Context) {
                 )
             }
             val finalMetrics = finalValidation.getOrThrow()
+            val verifiedSyncStatus = when {
+                targetDurationMs < 250L -> syncStatus
+                !FinalVerificationAgent.isDialogueDurationWithinTolerance(
+                    actualDurationMs = finalMetrics.durationMs,
+                    targetDurationMs = targetDurationMs
+                ) -> {
+                    outputFile.delete()
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "VoxCPM2 could not synchronize $dialogueId within " +
+                                "${FinalVerificationAgent.DIALOGUE_SYNC_TOLERANCE_MS} ms " +
+                                "(actual ${finalMetrics.durationMs} ms; target ${targetDurationMs} ms). " +
+                                "The line was not marked as successfully generated."
+                        )
+                    )
+                }
+                syncStatus == "NEEDS_ADAPTATION" -> "WITHIN_TOLERANCE_LIMITED_STRETCH"
+                else -> syncStatus
+            }
 
             val paramsSummary = buildString {
                 append("mode=").append(cloningDecision.mode.name)
@@ -560,6 +579,7 @@ class VoxCpm2TtsEngine(private val context: Context) {
                 if (finalMetrics.sampleRateHz != rawMetrics.sampleRateHz) {
                     append("->resampled=").append(finalMetrics.sampleRateHz).append("Hz")
                 }
+                append(", finalSync=").append(verifiedSyncStatus)
                 append(", stylePrefix=").append(if (stylePrefixApplied) "YES" else "NO")
             }
 
@@ -577,7 +597,7 @@ class VoxCpm2TtsEngine(private val context: Context) {
                     cloningUsed = cloningDecision.mode != VoxCpm2CloningMode.NONE,
                     emotionControlSupported = stylePrefixApplied,
                     generationParamsSummary = paramsSummary,
-                    syncStatus = syncStatus
+                    syncStatus = verifiedSyncStatus
                 )
             )
         } catch (ce: CancellationException) {
