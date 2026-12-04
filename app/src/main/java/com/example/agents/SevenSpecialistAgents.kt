@@ -1104,6 +1104,7 @@ class SevenSpecialistAgentsCoordinator(
             val featuresList: MutableList<com.example.engine.AcousticVoiceFeatures>,
             val similarityScores: MutableList<Float>,
             var centroidEmbedding: FloatArray,
+            var centroidSampleCount: Int = 1,
             var representativeSlicePath: String,
             var matchedSavedProfile: SpeakerProfileEntity? = null
         )
@@ -1194,12 +1195,12 @@ class SevenSpecialistAgentsCoordinator(
             val matchedExisting = bestCluster != null && bestScore >= 0.84f
             val assignedCluster = if (matchedExisting) {
                 val target = bestCluster!!
-                val previousSampleCount = target.featuresList.size
                 target.centroidEmbedding = AudioDspEngine.mergeNormalizedEmbeddingCentroid(
                     currentCentroid = target.centroidEmbedding,
                     nextEmbedding = acoustic.embedding,
-                    currentSampleCount = previousSampleCount
+                    currentSampleCount = target.centroidSampleCount
                 )
+                target.centroidSampleCount += 1
                 target.featuresList.add(acoustic)
                 target.similarityScores.add(bestScore)
                 target
@@ -1226,6 +1227,9 @@ class SevenSpecialistAgentsCoordinator(
                             )
                         }
                     } ?: acoustic.embedding,
+                    centroidSampleCount = if (savedMatch != null &&
+                        savedEmbeddingByLabel.containsKey(savedMatch.speakerLabel)
+                    ) 2 else 1,
                     representativeSlicePath = dlg.originalAudioSlicePath,
                     matchedSavedProfile = savedMatch
                 )
