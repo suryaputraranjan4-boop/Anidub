@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.local.DictionaryEntryEntity
 import com.example.engine.AudioDspEngine
+import com.example.engine.FinalVerificationAgent
 import com.example.engine.HinglishTtsNormalizer
 import com.example.engine.PcmAudioBuffer
 import com.example.engine.WeSpeakerEmbeddingOnnxEngine
@@ -274,6 +275,35 @@ class ExampleUnitTest {
 
         // Duplicate WeSpeaker entry must not exist
         assertTrue(catalog.none { it.modelId == "wespeaker_voxceleb_resnet34_lm" })
+    }
+
+    @Test
+    fun verifyDialogueSyncToleranceRejectsFalseSuccessfulTiming() {
+        assertTrue(
+            FinalVerificationAgent.isDialogueDurationWithinTolerance(
+                actualDurationMs = 1400L,
+                targetDurationMs = 1000L
+            )
+        )
+        assertTrue(
+            FinalVerificationAgent.isDialogueDurationWithinTolerance(
+                actualDurationMs = 600L,
+                targetDurationMs = 1000L
+            )
+        )
+        assertTrue(
+            FinalVerificationAgent.isDialogueDurationWithinTolerance(
+                actualDurationMs = 220L,
+                targetDurationMs = 100L
+            )
+        )
+        assertEquals(
+            false,
+            FinalVerificationAgent.isDialogueDurationWithinTolerance(
+                actualDurationMs = 1401L,
+                targetDurationMs = 1000L
+            )
+        )
     }
 
     @Test
