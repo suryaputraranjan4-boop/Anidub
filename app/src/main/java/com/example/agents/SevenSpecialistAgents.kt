@@ -1217,7 +1217,10 @@ class SevenSpecialistAgentsCoordinator(
                     acousticBase.copy(embedding = neuralResult.getOrThrow())
                 } else {
                     neuralEmbeddingFailureCount++
-                    null
+                    // Keep usable handcrafted acoustics if one neural inference fails.
+                    // This clip will be clustered with the 16-D fallback space, never compared
+                    // against a 256-D WeSpeaker centroid.
+                    acousticBase
                 }
             } else {
                 acousticBase
@@ -1326,9 +1329,9 @@ class SevenSpecialistAgentsCoordinator(
             weSpeakerEngine?.close()
         }
 
-        if (fallbackSlices.isNotEmpty() && clusters.isEmpty()) {
-            // There was no usable voiced clip in the episode. Create one generic, non-cloned
-            // profile so translation and synthesis can proceed without inventing identity evidence.
+        // Unmeasured clips must not be attached to the nearest known character by timestamp.
+        // Keep the pipeline non-blocking by routing them to one explicitly generic, non-cloned profile.
+        val genericFallbackCluster = if (fallbackSlices.isNotEmpty()) {
             val neutralFallbackFeature = AcousticVoiceFeatures(
                 f0MinHz = 0f,
                 f0MaxHz = 0f,
@@ -1344,27 +1347,25 @@ class SevenSpecialistAgentsCoordinator(
                 peakDbfs = -96f,
                 rmsDbfs = -96f
             )
-            clusters.add(
-                DiscoveredCluster(
-                    label = "A",
-                    characterName = "Speaker A (Generic Fallback)",
-                    featuresList = mutableListOf(neutralFallbackFeature),
-                    similarityScores = mutableListOf(),
-                    centroidEmbedding = FloatArray(16),
-                    centroidSampleCount = 1,
-                    representativeSlicePath = "",
-                    matchedSavedProfile = null
-                )
-            )
-        }
+            val label = nextAvailableLabel(claimedLabels)
+            claimedLabels.add(label)
+            DiscoveredCluster(
+                label = label,
+                characterName = "Unmeasured Dialogue (Generic Voice)",
+                featuresList = mutableListOf(neutralFallbackFeature),
+                similarityScores = mutableListOf(),
+                centroidEmbedding = FloatArray(16),
+                centroidSampleCount = 1,
+                representativeSlicePath = "",
+                matchedSavedProfile = null
+            ).also(clusters::add)
+        } else null
 
         for ((dlg, acoustic) in fallbackSlices) {
-            val target = knownAssignments.minByOrNull { assignment ->
-                abs(assignment.first.originalStartMs - dlg.originalStartMs)
-            }?.second ?: clusters.first()
+            val target = genericFallbackCluster
+                ?: throw IllegalStateException("Generic fallback profile was not created for an unmeasured dialogue.")
             fallbackCountsBySpeaker[target.label] = (fallbackCountsBySpeaker[target.label] ?: 0) + 1
-            val charId = target.matchedSavedProfile?.characterId?.takeIf { it.isNotBlank() }
-                ?: "CHAR-${episode.projectId}-${target.label}"
+            val charId = "CHAR-${episode.projectId}-${target.label}"
             updatedDialogues.add(
                 dlg.copy(
                     speakerLabel = target.label,
@@ -1373,7 +1374,7 @@ class SevenSpecialistAgentsCoordinator(
                     emotion = acoustic?.estimatedEmotion ?: dlg.emotion,
                     speakingStyle = acoustic?.speakingStyle ?: dlg.speakingStyle,
                     peakDbfs = acoustic?.peakDbfs ?: dlg.peakDbfs,
-                    errorNote = "Automatic nearest-speaker fallback used because this clip had no reliable voice features; confidence is unmeasured."
+                    errorNote = "Generic standalone voice used because speaker identity could not be measured; no known character was assigned."
                 )
             )
         }
@@ -1381,6 +1382,7 @@ class SevenSpecialistAgentsCoordinator(
         dao.insertDialogues(updatedDialogues)
 
         val speakerEntities = clusters.map { cluster ->
+            val isGenericFallback = cluster.label == genericFallbackCluster?.label
             val count = cluster.featuresList.size
             val voiced = cluster.featuresList.filter { it.f0MeanHz > 0f }
             val minF0 = if (voiced.isNotEmpty()) voiced.minOf { it.f0MinHz } else 0f
@@ -1431,10 +1433,16 @@ class SevenSpecialistAgentsCoordinator(
                 preferredTtsEngine = preservedTts,
                 voxcpmCfgValue = existingProfile?.voxcpmCfgValue ?: HinglishTtsNormalizer.DEFAULT_CFG_VALUE,
                 voxcpmInferenceSteps = existingProfile?.voxcpmInferenceSteps ?: HinglishTtsNormalizer.DEFAULT_INFERENCE_STEPS,
-                dialogueCount = count + (fallbackCountsBySpeaker[cluster.label] ?: 0),
+                dialogueCount = if (isGenericFallback) {
+                    fallbackCountsBySpeaker[cluster.label] ?: 0
+                } else {
+                    count + (fallbackCountsBySpeaker[cluster.label] ?: 0)
+                },
                 voiceConsistencyScore = avgSim,
                 characterId = charId,
-                visualIdentityNote = if (neuralEmbeddingSuccessCount > 0) {
+                visualIdentityNote = if (isGenericFallback) {
+                    "UNMEASURED_GENERIC_FALLBACK: standalone synthetic voice only; no character identity or reference audio was inferred."
+                } else if (neuralEmbeddingSuccessCount > 0) {
                     "Audio-Only WeSpeaker ResNet-34 ONNX 256-D embedding + acoustic prosody (VoxCeleb-trained; Japanese anime performance unverified)$continuityTag"
                 } else {
                     "Audio-Only On-Device Acoustic F0 & Spectral Clustering (Non-Neural Fallback; No visual/gender assumptions)$continuityTag"
@@ -1450,10 +1458,10 @@ class SevenSpecialistAgentsCoordinator(
         val stageStatus = if (speakerEntities.isNotEmpty() && assignedCount > 0) StageStatus.COMPLETED else StageStatus.FAILED
         val stageNotes = mutableListOf<String>()
         if (fallbackCount > 0) {
-            stageNotes.add("$fallbackCount line(s) used the nearest voiced speaker as a low-confidence fallback. Confidence remains unmeasured.")
+            stageNotes.add("$fallbackCount line(s) were routed to a separate generic standalone voice because speaker identity could not be measured.")
         }
         if (neuralEmbeddingFailureCount > 0) {
-            stageNotes.add("$neuralEmbeddingFailureCount clip(s) could not produce a WeSpeaker embedding and were assigned by the low-confidence fallback.")
+            stageNotes.add("$neuralEmbeddingFailureCount clip(s) could not produce a WeSpeaker embedding; usable clips retained acoustic fallback features.")
         }
         if (neuralEmbeddingSuccessCount == 0 && speakerModelOpenResult?.isFailure == true) {
             stageNotes.add("WeSpeaker initialization failed: ${speakerModelOpenResult.exceptionOrNull()?.localizedMessage}. Handcrafted acoustic features were used.")
