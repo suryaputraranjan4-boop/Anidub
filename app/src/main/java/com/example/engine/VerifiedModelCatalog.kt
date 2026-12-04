@@ -61,6 +61,11 @@ object VerifiedModelCatalog {
     const val VOXCPM2_BASE_LM_SHA256 = "75806a47e11d48499a9ebcb9c0ca0750117975d08364043ecf7229625aaa160d"
     const val VOXCPM2_ACOUSTIC_SHA256 = "5bde898488ad635ff55d24da53543768fa33d5e5cdc538ce190e5ef831038e85"
 
+    // WeSpeaker VoxCeleb ResNet-34 ONNX speaker embedding model.
+    const val WESPEAKER_MODEL_ID = "wespeaker_voxceleb_resnet34"
+    const val WESPEAKER_MODEL_FILENAME = "wespeaker_voxceleb_resnet34.onnx"
+    const val WESPEAKER_MODEL_SHA256 = "9fea6516d7ad6bf0a76c7689f5a49b65d330fad6dde96c91bb4435ffbfe056a1"
+
     // Distinct lifecycle / readiness states
     const val STATE_NOT_DOWNLOADED = "NOT_DOWNLOADED"
     const val STATE_DOWNLOADING = "DOWNLOADING"
@@ -304,6 +309,47 @@ object VerifiedModelCatalog {
                 sha256Checksum = "",
                 verificationLevel = "UNVERIFIED",
                 statusNote = "2 verified files (2.24 MB). Download to activate genuine on-device neural Silero VAD inference."
+            ),
+
+            ModelManifestEntity(
+                modelId = WESPEAKER_MODEL_ID,
+                modelName = "WeSpeaker VoxCeleb ResNet-34 (ONNX)",
+                modelVersion = "diarizeapp/wespeaker-voxceleb-resnet34@558ceeb",
+                specialistAgentNumber = 3,
+                category = "Neural Speaker Embedding (On-Device ONNX)",
+                purpose = "Extracts 256-dimensional neural speaker embeddings from 16 kHz mono speech for project-level speaker matching and cross-episode voice continuity.",
+                sourceUrl = "https://huggingface.co/diarizeapp/wespeaker-voxceleb-resnet34",
+                fileFormat = "ONNX FP32 (provider reports approximately 26.5 MB; exact byte count is not pinned)",
+                supportedLanguages = "Speaker identity embedding trained on VoxCeleb English speech; Japanese anime cross-language quality requires episode validation.",
+                actualFilesNeededJson = WESPEAKER_MODEL_FILENAME,
+                filesManifestJson = serializeManifest(
+                    listOf(
+                        ModelArtifactFile(
+                            filename = WESPEAKER_MODEL_FILENAME,
+                            relativePath = WESPEAKER_MODEL_FILENAME,
+                            downloadUrl = "https://huggingface.co/diarizeapp/wespeaker-voxceleb-resnet34/resolve/558ceeb/$WESPEAKER_MODEL_FILENAME",
+                            expectedBytes = 0L,
+                            expectedSha256 = WESPEAKER_MODEL_SHA256,
+                            role = "WEIGHTS"
+                        )
+                    )
+                ),
+                downloadArtifactUrl = "https://huggingface.co/diarizeapp/wespeaker-voxceleb-resnet34/resolve/558ceeb/$WESPEAKER_MODEL_FILENAME",
+                expectedSizeBytes = 0L,
+                isSizeKnown = false,
+                licenseName = "Apache-2.0",
+                licenseNotes = "Model repository declares Apache-2.0. Pretrained model is trained on VoxCeleb; review dataset attribution/terms for redistribution. SHA-256 is enforced; exact remote byte count is intentionally not fabricated.",
+                runtimeCompatibility = RUNTIME_ONNX_COMPATIBLE,
+                compatibilitySummary = "Runs locally with ONNX Runtime Mobile on arm64-v8a. Model readiness requires SHA-256 verification and a live ONNX inference self-test. Produces 256-D embeddings; Japanese anime voice matching still needs real-episode validation.",
+                requiredDependencies = "Bundled ONNX Runtime Mobile (onnxruntime-android 1.20.0); 16 kHz mono Kaldi-style 80-bin filterbank frontend.",
+                isGatedHuggingFace = false,
+                isExperimentalArchived = false,
+                downloadState = STATE_NOT_DOWNLOADED,
+                verifiedFilesCount = 0,
+                totalFilesCount = 1,
+                sha256Checksum = "",
+                verificationLevel = "UNVERIFIED",
+                statusNote = "Download the approximately 26.5 MB model; exact file size is not pinned, but SHA-256 is checked before an ONNX inference self-test."
             ),
 
             // =========================================================================
