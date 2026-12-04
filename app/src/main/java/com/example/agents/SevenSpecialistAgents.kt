@@ -17,6 +17,7 @@ import com.example.data.local.VoiceGenerationRecordEntity
 import com.example.data.remote.DirectGeminiApiClient
 import com.example.data.remote.GeminiDialogueRewriteResult
 import com.example.engine.AudioDspEngine
+import com.example.engine.AcousticVoiceFeatures
 import com.example.engine.FinalVerificationAgent
 import com.example.engine.GeneratedSubtitleBundle
 import com.example.engine.HinglishTtsNormalizer
@@ -1586,11 +1587,7 @@ class SevenSpecialistAgentsCoordinator(
 
         val updated = episode.copy(
             currentStageNumber = 7,
-            currentStageName = when (stageStatus) {
-                StageStatus.COMPLETED -> "Stage 7 — Global Dialogue IDs Assigned"
-                StageStatus.PARTIAL -> "Stage 7 — Partial ($unidentifiedCount Unidentified)"
-                else -> "Stage 7 — Failed (All Speakers Unidentified)"
-            },
+            currentStageName = "Stage 7 — Global Dialogue IDs Assigned",
             completedStagesMask = invalidateDownstreamStages(episode.completedStagesMask, 7),
             lastErrorMessage = null,
             updatedAt = System.currentTimeMillis()
