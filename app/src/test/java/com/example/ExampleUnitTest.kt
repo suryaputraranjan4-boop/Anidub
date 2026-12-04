@@ -4,6 +4,7 @@ import com.example.data.local.DictionaryEntryEntity
 import com.example.engine.AudioDspEngine
 import com.example.engine.HinglishTtsNormalizer
 import com.example.engine.PcmAudioBuffer
+import com.example.engine.WeSpeakerEmbeddingOnnxEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -132,6 +133,33 @@ class ExampleUnitTest {
                 val (vocal, background) = AudioDspEngine.complementarySamplePair(source, candidate)
                 assertEquals(source, vocal.toInt() + background.toInt())
             }
+        }
+    }
+
+    @Test
+    fun verifyWeSpeakerFrontendProducesFinite80BinFbank() {
+        val sampleRate = 16000
+        val input = ShortArray(sampleRate * 2) { index ->
+            val fundamental = sin(2.0 * PI * 180.0 * index / sampleRate)
+            val harmonic = 0.35 * sin(2.0 * PI * 360.0 * index / sampleRate)
+            ((fundamental + harmonic) * 9000.0).toInt().toShort()
+        }
+
+        val features = WeSpeakerEmbeddingOnnxEngine.computeLogMelFbank(input, sampleRate)
+
+        assertTrue("Two seconds of audio should produce multiple fbank frames", features.size > 100)
+        assertTrue("Each fbank frame must contain 80 mel bins", features.all { it.size == 80 })
+        assertTrue("Fbank features must be finite", features.all { frame -> frame.all { it.isFinite() } })
+    }
+
+    @Test
+    fun verifyWeSpeakerFrontendRejectsNon16kAudioWithoutResampling() {
+        val input = ShortArray(8000) { 1000 }
+        try {
+            WeSpeakerEmbeddingOnnxEngine.computeLogMelFbank(input, 8000)
+            throw AssertionError("The fbank frontend must reject non-16 kHz input.")
+        } catch (_: IllegalArgumentException) {
+            // Expected: the caller must resample before feature extraction.
         }
     }
 
