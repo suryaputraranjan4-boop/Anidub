@@ -165,11 +165,17 @@ class ModelDownloadManager(
                         }
                         presentCount == diskStatuses.size && diskStatuses.isNotEmpty() -> {
                             when (spec.modelId) {
-                                "silero_vad_onnx" -> {
-                                    val onnxFile = File(getModelDirectory(spec.modelId), "onnx/model.onnx")
-                                    val loadCheck = SileroVadOnnxEngine.verifyModelLoadable(onnxFile)
-                                    if (loadCheck.isSuccess) {
-                                        val level = computeVerificationLevel(VerifiedModelCatalog.parseManifest(spec.filesManifestJson))
+                                "silero_vad_onnx", VerifiedModelCatalog.WESPEAKER_MODEL_ID -> {
+                                    val artifacts = VerifiedModelCatalog.parseManifest(spec.filesManifestJson)
+                                    val integrityCheck = verifyArtifactFiles(artifacts, getModelDirectory(spec.modelId))
+                                    val loadCheck = if (integrityCheck.isSuccess) {
+                                        verifyModelRuntimeLoad(spec.modelId, getModelDirectory(spec.modelId))
+                                    } else {
+                                        Result.failure(integrityCheck.exceptionOrNull()!!)
+                                    }
+                                    if (integrityCheck.isSuccess && loadCheck.isSuccess) {
+                                        val primarySha = integrityCheck.getOrThrow()
+                                        val level = computeVerificationLevel(artifacts)
                                         spec.copy(
                                             downloadState = VerifiedModelCatalog.STATE_READY,
                                             downloadProgressPercent = 100,
@@ -177,19 +183,20 @@ class ModelDownloadManager(
                                             verifiedFilesCount = presentCount,
                                             installedVersion = existing?.installedVersion?.ifBlank { spec.modelVersion } ?: spec.modelVersion,
                                             localFilePath = getModelDirectory(spec.modelId).absolutePath,
-                                            sha256Checksum = existing?.sha256Checksum.orEmpty(),
+                                            sha256Checksum = primarySha,
                                             verificationLevel = level,
-                                            statusNote = "READY: All $presentCount/${diskStatuses.size} files verified & ${loadCheck.getOrThrow()}."
+                                            statusNote = "READY: All $presentCount/${diskStatuses.size} files passed size/SHA-256 verification & ${loadCheck.getOrThrow()}."
                                         )
                                     } else {
+                                        val failure = integrityCheck.exceptionOrNull() ?: loadCheck.exceptionOrNull()
                                         spec.copy(
                                             downloadState = VerifiedModelCatalog.STATE_FAILED,
                                             downloadProgressPercent = 100,
                                             downloadedBytes = completeBytes,
                                             verifiedFilesCount = presentCount,
                                             localFilePath = getModelDirectory(spec.modelId).absolutePath,
-                                            verificationLevel = "LOAD_FAILED",
-                                            statusNote = "Files downloaded on disk but ONNX Runtime failed to load: ${loadCheck.exceptionOrNull()?.localizedMessage}"
+                                            verificationLevel = if (integrityCheck.isFailure) "SHA256_FAILED" else "LOAD_FAILED",
+                                            statusNote = "Installed ONNX model verification failed: ${failure?.localizedMessage ?: "unknown verification error"}"
                                         )
                                     }
                                 }
@@ -406,21 +413,33 @@ class ModelDownloadManager(
                 return@withContext Result.failure(UnsupportedOperationException(msg))
             }
 
-            // Check storage space (reserve 250 MB headroom for multi-GB GGUF packages, 25 MB for small ONNX)
+            // Unknown-size model artifacts still consume real device storage. Use current file
+            // lengths for resume accounting and reserve a larger safety margin for those packages.
+            val hasUnknownWeightSize = artifacts.any { it.role == "WEIGHTS" && it.expectedBytes <= 0L }
             val alreadyOnDiskBytes = artifacts.sumOf { art ->
-                val f = File(modelDir, art.relativePath)
-                val p = File(modelDir, "${art.relativePath}.part")
+                val target = File(modelDir, art.relativePath)
+                val partial = File(modelDir, "${art.relativePath}.part")
                 when {
-                    f.exists() && f.length() == art.expectedBytes -> f.length()
-                    p.exists() && p.length() <= art.expectedBytes -> p.length()
+                    target.isFile && target.length() > 0L &&
+                        (art.expectedBytes <= 0L || target.length() == art.expectedBytes) -> target.length()
+                    partial.isFile && partial.length() > 0L &&
+                        (art.expectedBytes <= 0L || partial.length() <= art.expectedBytes) -> partial.length()
                     else -> 0L
                 }
             }
             val remainingToDownload = (totalExpectedBytes - alreadyOnDiskBytes).coerceAtLeast(0L)
             val freeBytes = getAvailableStorageBytes()
-            val safetyMarginBytes = if (totalExpectedBytes >= 500_000_000L) 250L * 1000L * 1000L else 25L * 1000L * 1000L
+            val safetyMarginBytes = when {
+                totalExpectedBytes >= 500_000_000L -> 250L * 1000L * 1000L
+                hasUnknownWeightSize -> 160L * 1000L * 1000L
+                else -> 25L * 1000L * 1000L
+            }
             if (freeBytes < remainingToDownload + safetyMarginBytes) {
-                val headroomLabel = if (totalExpectedBytes >= 500_000_000L) "250 MB" else "25 MB"
+                val headroomLabel = when {
+                    totalExpectedBytes >= 500_000_000L -> "250 MB"
+                    hasUnknownWeightSize -> "160 MB"
+                    else -> "25 MB"
+                }
                 val msg = "Insufficient device storage: Needs ${formatCompactSize(remainingToDownload)} (+$headroomLabel headroom), available ${formatCompactSize(freeBytes)}."
                 val failed = model.copy(downloadState = VerifiedModelCatalog.STATE_FAILED, statusNote = msg)
                 dao.updateModel(failed)
@@ -438,7 +457,9 @@ class ModelDownloadManager(
                 targetFile.parentFile?.mkdirs()
                 val partialFile = File(modelDir, "${artifact.relativePath}.part")
 
-                if (targetFile.exists() && targetFile.length() == artifact.expectedBytes) {
+                if (targetFile.isFile && targetFile.length() > 0L &&
+                    (artifact.expectedBytes <= 0L || targetFile.length() == artifact.expectedBytes)
+                ) {
                     val existingSha = computeSha256Hex(targetFile)
                     val hashMatches = artifact.expectedSha256.isBlank() ||
                         existingSha.equals(artifact.expectedSha256, ignoreCase = true)
@@ -499,8 +520,13 @@ class ModelDownloadManager(
                             var lastProgressUpdateMs = 0L
                             while (bodyStream.read(buffer).also { bytesRead = it } != -1) {
                                 coroutineContext.ensureActive()
-                                fos.write(buffer, 0, bytesRead)
                                 fileDownloaded += bytesRead
+                                if (artifact.expectedBytes <= 0L && fileDownloaded > 256L * 1024L * 1024L) {
+                                    throw IllegalStateException(
+                                        "Unknown-size model download exceeded the 256 MiB safety limit for ${artifact.relativePath}."
+                                    )
+                                }
+                                fos.write(buffer, 0, bytesRead)
 
                                 val now = System.currentTimeMillis()
                                 if (now - lastProgressUpdateMs >= 200L) {
@@ -767,6 +793,39 @@ class ModelDownloadManager(
         )
         dao.updateModel(verified)
         Result.success(verified)
+    }
+
+    /**
+     * Startup integrity check. Model files are never marked READY based only on their presence.
+     * Exact byte counts are enforced when pinned; SHA-256 is enforced whenever supplied.
+     */
+    private suspend fun verifyArtifactFiles(
+        artifacts: List<ModelArtifactFile>,
+        modelDir: File
+    ): Result<String> {
+        if (artifacts.isEmpty()) {
+            return Result.failure(IllegalStateException("Model manifest contains no files to verify."))
+        }
+        var primarySha = ""
+        for (artifact in artifacts) {
+            val file = File(modelDir, artifact.relativePath)
+            if (!file.isFile || file.length() <= 0L) {
+                return Result.failure(IllegalStateException("Missing or empty model file: ${artifact.relativePath}"))
+            }
+            if (artifact.expectedBytes > 0L && file.length() != artifact.expectedBytes) {
+                return Result.failure(IllegalStateException(
+                    "Size mismatch for ${artifact.relativePath}: got ${file.length()} B, expected ${artifact.expectedBytes} B."
+                ))
+            }
+            if (artifact.expectedSha256.isNotBlank()) {
+                val actualSha = computeSha256Hex(file)
+                if (!actualSha.equals(artifact.expectedSha256, ignoreCase = true)) {
+                    return Result.failure(IllegalStateException("SHA-256 mismatch for ${artifact.relativePath}."))
+                }
+                if (artifact.role == "WEIGHTS" && primarySha.isEmpty()) primarySha = actualSha
+            }
+        }
+        return Result.success(primarySha)
     }
 
     private suspend fun verifyModelRuntimeLoad(modelId: String, modelDir: File): Result<String> {
