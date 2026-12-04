@@ -185,8 +185,8 @@ class ExampleUnitTest {
     fun verifyAndroidOnlyModelCatalogHonestyAndExactSizes() {
         val catalog = com.example.engine.VerifiedModelCatalog.buildVerifiedModelCatalog()
         assertEquals(
-            "Expected 10 catalog entries (2 downloadable neural + 1 Direct Gemini + 3 built-in local + 4 unsupported desktop PyTorch)",
-            10,
+            "Expected 11 catalog entries (3 downloadable neural + 1 Direct Gemini + 3 built-in local + 4 unsupported desktop PyTorch)",
+            11,
             catalog.size
         )
 
@@ -208,9 +208,12 @@ class ExampleUnitTest {
             assertEquals("Manifest round-trip mismatch for ${model.modelId}", files, reparsed)
         }
 
-        // Only VoxCPM2 GGUF and Silero VAD ONNX should be downloadable on Android
+        // Only the two VoxCPM2 GGUF files, Silero VAD, and WeSpeaker are downloadable on Android.
         val downloadable = catalog.filter { com.example.engine.VerifiedModelCatalog.isDownloadablePackage(it) }
-        assertEquals(listOf("voxcpm2_gguf", "silero_vad_onnx"), downloadable.map { it.modelId })
+        assertEquals(
+            listOf("voxcpm2_gguf", "silero_vad_onnx", "wespeaker_voxceleb_resnet34"),
+            downloadable.map { it.modelId }
+        )
 
         val voxcpm2 = catalog.first { it.modelId == "voxcpm2_gguf" }
         assertEquals(2_827_471_232L, voxcpm2.expectedSizeBytes)
@@ -235,6 +238,20 @@ class ExampleUnitTest {
         assertEquals(2_244_097L, silero.expectedSizeBytes)
         assertEquals(2, silero.totalFilesCount)
         assertEquals(com.example.engine.VerifiedModelCatalog.RUNTIME_ONNX_COMPATIBLE, silero.runtimeCompatibility)
+
+        // WeSpeaker has a pinned SHA-256 but intentionally no invented remote byte count.
+        val weSpeaker = catalog.first { it.modelId == "wespeaker_voxceleb_resnet34" }
+        assertEquals(0L, weSpeaker.expectedSizeBytes)
+        assertEquals(false, weSpeaker.isSizeKnown)
+        assertEquals(1, weSpeaker.totalFilesCount)
+        assertEquals(com.example.engine.VerifiedModelCatalog.RUNTIME_ONNX_COMPATIBLE, weSpeaker.runtimeCompatibility)
+        val weSpeakerFiles = com.example.engine.VerifiedModelCatalog.parseManifest(weSpeaker.filesManifestJson)
+        assertEquals(1, weSpeakerFiles.size)
+        assertEquals("wespeaker_voxceleb_resnet34.onnx", weSpeakerFiles.single().filename)
+        assertEquals(
+            "9fea6516d7ad6bf0a76c7689f5a49b65d330fad6dde96c91bb4435ffbfe056a1",
+            weSpeakerFiles.single().expectedSha256
+        )
 
         // Direct Gemini API is the sole online AI service
         val gemini = catalog.first { it.modelId == "direct_gemini_api" }
