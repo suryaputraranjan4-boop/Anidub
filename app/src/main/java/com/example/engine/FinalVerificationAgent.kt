@@ -59,6 +59,14 @@ object FinalVerificationAgent {
      */
     const val NON_SILENT_RMS_THRESHOLD_DBFS = -55.0f
 
+    /** Maximum accepted dialogue WAV duration drift from its source segment. */
+    const val DIALOGUE_SYNC_TOLERANCE_MS = 400L
+
+    internal fun isDialogueDurationWithinTolerance(actualDurationMs: Long, targetDurationMs: Long): Boolean {
+        if (targetDurationMs < 250L) return true
+        return abs(actualDurationMs - targetDurationMs) <= DIALOGUE_SYNC_TOLERANCE_MS
+    }
+
     fun verifyExportedOutput(
         outputFile: File,
         exportFormat: String,
@@ -115,6 +123,7 @@ object FinalVerificationAgent {
         } else {
             val invalidAudioDetails = mutableListOf<String>()
             val silentDialogues = mutableListOf<String>()
+            val durationMismatches = mutableListOf<String>()
             var lowestDialogueRms = 0f
 
             for (dlg in dialogues) {
@@ -135,6 +144,11 @@ object FinalVerificationAgent {
                 } else if (metrics.rmsDbfs < NON_SILENT_RMS_THRESHOLD_DBFS) {
                     silentDialogues.add("${dlg.dialogueId}(${metrics.rmsDbfs} dBFS)")
                 }
+                if (!isDialogueDurationWithinTolerance(metrics.durationMs, dlg.originalDurationMs)) {
+                    durationMismatches.add(
+                        "${dlg.dialogueId}(actual ${metrics.durationMs} ms vs target ${dlg.originalDurationMs} ms)"
+                    )
+                }
                 if (lowestDialogueRms == 0f || metrics.rmsDbfs < lowestDialogueRms) {
                     lowestDialogueRms = metrics.rmsDbfs
                 }
@@ -153,6 +167,7 @@ object FinalVerificationAgent {
 
             val allDialoguesOk = invalidAudioDetails.isEmpty() &&
                 silentDialogues.isEmpty() &&
+                durationMismatches.isEmpty() &&
                 unidentifiedSpeakers.isEmpty() &&
                 missingMixedText.isEmpty() &&
                 scriptViolations.isEmpty() &&
@@ -166,6 +181,7 @@ object FinalVerificationAgent {
                         allDialoguesOk -> "All ${dialogues.size} dialogue WAVs strictly decoded (min RMS ${lowestDialogueRms} dBFS), valid speakers, Mixed-Script text, and timeline bounds."
                         invalidAudioDetails.isNotEmpty() -> "${invalidAudioDetails.size}/${dialogues.size} dialogue WAVs failed strict decode: ${invalidAudioDetails.take(3).joinToString(", ")}."
                         silentDialogues.isNotEmpty() -> "${silentDialogues.size}/${dialogues.size} dialogue WAVs are silent (< $NON_SILENT_RMS_THRESHOLD_DBFS dBFS): ${silentDialogues.take(3).joinToString(", ")}."
+                        durationMismatches.isNotEmpty() -> "${durationMismatches.size}/${dialogues.size} dialogue WAVs exceed the ${DIALOGUE_SYNC_TOLERANCE_MS} ms source-duration tolerance: ${durationMismatches.take(3).joinToString(", ")}."
                         unidentifiedSpeakers.isNotEmpty() -> "${unidentifiedSpeakers.size} dialogue(s) have UNIDENTIFIED speaker (${unidentifiedSpeakers.take(4).joinToString { it.dialogueId }})."
                         missingMixedText.isNotEmpty() -> "${missingMixedText.size} dialogue(s) missing translated text (${missingMixedText.take(4).joinToString { it.dialogueId }})."
                         scriptViolations.isNotEmpty() -> "${scriptViolations.size} dialogue(s) violate Mixed-Script Devanagari+English rule (${scriptViolations.take(4).joinToString { it.dialogueId }})."
