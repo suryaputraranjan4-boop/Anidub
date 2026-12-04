@@ -27,7 +27,7 @@ struct MiniCPMLM {
     int n_vocab   = 0;   // 73448
 
     // Reusable batch object
-    struct llama_batch batch;
+    struct llama_batch batch{};
     int    batch_size_alloc = 0;   // allocated batch size
     float *batch_embd_data = nullptr;  // mutable embd buffer for batch
 
