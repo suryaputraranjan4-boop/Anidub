@@ -1903,14 +1903,29 @@ class SevenSpecialistAgentsCoordinator(
             }
         }
 
-        // Re-assign globally sequential unique IDs (A-001, B-002, A-003...) across all assembled dialogues
+        // Re-assign globally sequential unique IDs after sentence splitting. Any legacy empty
+        // speaker label inherits the nearest chronologically identified speaker, or generic A.
         val sortedFinal = assembledDialogues.sortedBy { it.originalStartMs }
-        val distinctSpeakers = sortedFinal.map { it.speakerLabel }.distinct().sorted()
+        val knownSpeakerLabels = sortedFinal.mapIndexedNotNull { index, dialogue ->
+            val label = dialogue.speakerLabel.trim().uppercase()
+            if (label.isNotBlank() && label != "?" && label != "UNASSIGNED" && label != "UNIDENTIFIED") {
+                index to label
+            } else null
+        }
+        val labelsForFinal = sortedFinal.mapIndexed { index, dialogue ->
+            val label = dialogue.speakerLabel.trim().uppercase()
+            if (label.isNotBlank() && label != "?" && label != "UNASSIGNED" && label != "UNIDENTIFIED") {
+                label
+            } else {
+                knownSpeakerLabels.minByOrNull { abs(it.first - index) }?.second ?: "A"
+            }
+        }
+        val distinctSpeakers = labelsForFinal.distinct().sorted()
         val batchBySpeaker = distinctSpeakers.withIndex().associate { (idx, lbl) -> lbl to (idx + 1) }
         val countPerSpeaker = mutableMapOf<String, Int>()
         val finalNumbered = sortedFinal.mapIndexed { idx, dlg ->
             val globalNum = idx + 1
-            val label = dlg.speakerLabel.trim().uppercase().ifBlank { "UNIDENTIFIED" }
+            val label = labelsForFinal[idx]
             val newId = "$label-%03d".format(globalNum)
             val spOrder = (countPerSpeaker[label] ?: 0) + 1
             countPerSpeaker[label] = spOrder
@@ -3551,7 +3566,9 @@ class SevenSpecialistAgentsCoordinator(
 
         val scriptValidation = MixedScriptLanguageEngine.validateMixedScript(updatedDisplayText)
         val updatedEmotion = newEmotion?.trim()?.takeIf { it.isNotBlank() } ?: dlg.emotion
-        val cleanSpeaker = dlg.speakerLabel.ifBlank { "UNIDENTIFIED" }
+        val cleanSpeaker = dlg.speakerLabel.trim().uppercase().takeIf {
+            it.isNotBlank() && it != "?" && it != "UNASSIGNED" && it != "UNIDENTIFIED"
+        } ?: "A"
         val speakerProfile = speakers[cleanSpeaker] ?: SpeakerProfileEntity(
             projectId = episode.projectId,
             episodeId = episode.id,
