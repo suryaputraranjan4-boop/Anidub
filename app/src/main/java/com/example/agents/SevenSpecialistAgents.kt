@@ -2178,8 +2178,10 @@ class SevenSpecialistAgentsCoordinator(
         val failedSpeakers = mutableListOf<String>()
         val updatedSpeakers = speakers.map { sp ->
             val speakerDialogues = dialogues.filter { it.speakerLabel == sp.speakerLabel }
-            // Pick the first dialogue slice for this speaker that strictly decodes as non-silent PCM WAV
-            val validSourceFile = speakerDialogues
+            val isGenericFallback = sp.visualIdentityNote.startsWith("UNMEASURED_GENERIC_FALLBACK:")
+            // Generic fallback profiles intentionally use standalone TTS and require no identity reference.
+            // Other profiles pick the first source slice that strictly decodes as non-silent PCM WAV.
+            val validSourceFile = if (isGenericFallback) null else speakerDialogues
                 .map { File(it.originalAudioSlicePath) }
                 .plus(File(sp.voiceReferencePath))
                 .firstOrNull { candidate ->
@@ -2207,7 +2209,9 @@ class SevenSpecialistAgentsCoordinator(
                     ""
                 }
             } else {
-                failedSpeakers.add("${sp.characterName}(missing/silent vocal slice)")
+                if (!isGenericFallback) {
+                    failedSpeakers.add("${sp.characterName}(missing/silent vocal slice)")
+                }
                 ""
             }
 
@@ -2220,7 +2224,10 @@ class SevenSpecialistAgentsCoordinator(
         }
         dao.insertSpeakerProfiles(updatedSpeakers)
 
-        val readyCount = updatedSpeakers.count { it.voiceReferencePath.isNotBlank() }
+        val readyCount = updatedSpeakers.count {
+            it.voiceReferencePath.isNotBlank() ||
+                it.visualIdentityNote.startsWith("UNMEASURED_GENERIC_FALLBACK:")
+        }
         val stageStatus = when {
             readyCount == updatedSpeakers.size && updatedSpeakers.isNotEmpty() -> StageStatus.COMPLETED
             readyCount > 0 -> StageStatus.PARTIAL
@@ -2241,6 +2248,9 @@ class SevenSpecialistAgentsCoordinator(
             inputSummary = "${updatedSpeakers.size} speaker profiles",
             outputSummary = if (stageStatus == StageStatus.COMPLETED) {
                 updatedSpeakers.joinToString {
+                    if (it.visualIdentityNote.startsWith("UNMEASURED_GENERIC_FALLBACK:")) {
+                        return@joinToString "${it.characterName}: Standalone generic voice (no reference audio needed)"
+                    }
                     val mode = if (it.rightsConsentConfirmed) {
                         if (it.referenceTranscript.isNotBlank()) "Consented Continuation Cloning" else "Consented Controllable Cloning"
                     } else {
