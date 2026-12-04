@@ -934,9 +934,22 @@ object AudioDspEngine {
                 }
             }
 
-            val sampleRate = wavHdr.sampleRateHz.coerceIn(16000, 48000)
-            val audioChannels = wavHdr.channels.coerceIn(1, 2)
+            val sampleRate = wavHdr.sampleRateHz
+            if (sampleRate !in 16000..48000) {
+                return Result.failure(IllegalArgumentException(
+                    "MP4 export requires a 16–48 kHz mixed WAV; received ${sampleRate} Hz. Resample the mix first."
+                ))
+            }
+            if (wavHdr.bitsPerSample != 16 || wavHdr.channels !in 1..2) {
+                return Result.failure(IllegalArgumentException(
+                    "MP4 export requires 16-bit PCM with 1 or 2 channels; received ${wavHdr.bitsPerSample}-bit/${wavHdr.channels}-channel audio."
+                ))
+            }
+            val audioChannels = wavHdr.channels
             val bytesPerFrame = audioChannels * 2
+            if (wavHdr.dataByteSize % bytesPerFrame.toLong() != 0L) {
+                return Result.failure(IllegalArgumentException("Mixed WAV payload is not aligned to complete PCM frames."))
+            }
 
             val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, audioChannels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
@@ -960,6 +973,7 @@ object AudioDspEngine {
             }
 
             videoExtractor.selectTrack(videoTrackIndex)
+            val sourceVideoStartPtsUs = videoExtractor.sampleTime.takeIf { it >= 0L } ?: 0L
             val maxVideoBufSize = if (videoFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                 videoFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(256 * 1024)
             } else {
@@ -1007,7 +1021,7 @@ object AudioDspEngine {
                     videoInfo.offset = 0
                     videoInfo.size = sampleSize
                     videoInfo.presentationTimeUs = nextPts
-                    videoInfo.flags = videoExtractor.sampleFlags
+                    videoInfo.flags = mapExtractorSampleFlagsToCodecBufferFlags(videoExtractor.sampleFlags)
                     muxer!!.writeSampleData(muxVideoTrack, videoBuf, videoInfo)
                     if (videoStartPtsUs < 0L) videoStartPtsUs = nextPts
                     if (nextPts > videoEndPtsUs) videoEndPtsUs = nextPts
@@ -1028,23 +1042,31 @@ object AudioDspEngine {
                         if (inBuf != null) {
                             inBuf.clear()
                             if (remainingWavBytes <= 0L) {
-                                aacEncoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                val eosPtsUs = sourceVideoStartPtsUs + (framesFed * 1_000_000L) / sampleRate.toLong()
+                                aacEncoder.queueInputBuffer(inIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 audioInputDone = true
                             } else {
                                 val maxBytes = min(remainingWavBytes, min(inBuf.capacity().toLong(), pcmReadChunk.size.toLong())).toInt()
                                 val alignedReq = (maxBytes / bytesPerFrame) * bytesPerFrame
-                                val read = if (alignedReq > 0) wavStream.read(pcmReadChunk, 0, alignedReq) else -1
-                                if (read <= 0) {
-                                    aacEncoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    audioInputDone = true
-                                } else {
-                                    val validRead = (read / bytesPerFrame) * bytesPerFrame
-                                    val ptsUs = (framesFed * 1_000_000L) / sampleRate.toLong()
-                                    inBuf.put(pcmReadChunk, 0, validRead)
-                                    aacEncoder.queueInputBuffer(inIdx, 0, validRead, ptsUs, 0)
-                                    framesFed += (validRead / bytesPerFrame).toLong()
-                                    remainingWavBytes -= validRead.toLong()
+                                if (alignedReq <= 0) {
+                                    return Result.failure(IllegalStateException("Mixed WAV ended with an incomplete PCM frame."))
                                 }
+                                var bytesRead = 0
+                                while (bytesRead < alignedReq) {
+                                    val chunkRead = wavStream.read(pcmReadChunk, bytesRead, alignedReq - bytesRead)
+                                    if (chunkRead < 0) break
+                                    if (chunkRead > 0) bytesRead += chunkRead
+                                }
+                                if (bytesRead != alignedReq) {
+                                    return Result.failure(IllegalStateException(
+                                        "Unexpected EOF in mixed WAV: read $bytesRead of $alignedReq expected bytes."
+                                    ))
+                                }
+                                val ptsUs = sourceVideoStartPtsUs + (framesFed * 1_000_000L) / sampleRate.toLong()
+                                inBuf.put(pcmReadChunk, 0, alignedReq)
+                                aacEncoder.queueInputBuffer(inIdx, 0, alignedReq, ptsUs, 0)
+                                framesFed += (alignedReq / bytesPerFrame).toLong()
+                                remainingWavBytes -= alignedReq.toLong()
                             }
                         }
                     }
@@ -1217,10 +1239,37 @@ object AudioDspEngine {
     }
 
     /**
-     * Agent 6 DSP Separation:
-     * Preserves lossless Original Master and creates:
-     * 1. Dialogue/Vocal-focused stem (115Hz - 3800Hz formant isolation)
-     * 2. Residual Background/Accompaniment stem (Exact complement preserving BGM, SFX, ambience).
+     * Convert MediaExtractor sample flags to MediaCodec/MediaMuxer flags.
+     * The two APIs use different flag namespaces; passing sampleFlags directly is invalid.
+     */
+    internal fun mapExtractorSampleFlagsToCodecBufferFlags(sampleFlags: Int): Int {
+        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED) != 0) {
+            throw IllegalArgumentException("Encrypted video samples cannot be copied into an unencrypted MP4 export.")
+        }
+        return if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+            MediaCodec.BUFFER_FLAG_KEY_FRAME
+        } else {
+            0
+        }
+    }
+
+    /**
+     * Produce bounded PCM16 stems whose sum exactly reconstructs the source sample.
+     * The vocal candidate is constrained so the residual remains representable as PCM16.
+     */
+    internal fun complementarySamplePair(originalSample: Int, vocalCandidate: Int): Pair<Short, Short> {
+        val source = originalSample.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+        val minVocal = max(Short.MIN_VALUE.toInt(), source - Short.MAX_VALUE.toInt())
+        val maxVocal = min(Short.MAX_VALUE.toInt(), source - Short.MIN_VALUE.toInt())
+        val vocal = vocalCandidate.coerceIn(minVocal, maxVocal)
+        val background = source - vocal
+        return vocal.toShort() to background.toShort()
+    }
+
+    /**
+     * Local band-pass/residual approximation only. This is NOT neural source separation:
+     * it cannot independently recover music, ambience, dialogue, or individual sound effects.
+     * The residual is kept complementary so recombining both stems does not change the master.
      */
     fun separateStemsDsp(
         originalAudioFile: File,
@@ -1258,11 +1307,13 @@ object AudioDspEngine {
             prevIn = x
             lpState += alphaLp * (hpState - lpState)
 
-            val vocalVal = (lpState * 0.92).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            val bgVal = (x - vocalVal * 0.78).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val (vocalSample, backgroundSample) = complementarySamplePair(
+                originalSample = x.roundToInt(),
+                vocalCandidate = (lpState * 0.92).roundToInt()
+            )
 
-            vocalSamples[i] = vocalVal.toShort()
-            bgSamples[i] = bgVal.toShort()
+            vocalSamples[i] = vocalSample
+            bgSamples[i] = backgroundSample
         }
 
         var idx = 0
@@ -1274,10 +1325,11 @@ object AudioDspEngine {
                 sumSq += v * v
             }
             val rms = sqrt(sumSq / max(1, end - idx))
-            if (rms < 0.035) {
+            // Only suppress near-silence; a higher cutoff would erase quiet anime dialogue.
+            if (rms < 0.004) {
                 for (k in idx until end) {
                     bgSamples[k] = mono.samples[k]
-                    vocalSamples[k] = (vocalSamples[k] * 0.15).toInt().toShort()
+                    vocalSamples[k] = 0
                 }
             }
             idx = end
