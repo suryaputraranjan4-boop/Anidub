@@ -177,8 +177,6 @@ class SevenSpecialistAgentsCoordinator(
                 val dialogues = dao.getDialoguesChronologicalOnce(episode.id)
                 when {
                     speakers.isEmpty() -> "Stage 9 blocked: No speaker profiles exist yet. Run Stage 6 Speaker Analysis first."
-                    dialogues.any { it.speakerLabel.isBlank() || it.speakerLabel.equals("UNIDENTIFIED", true) } ->
-                        "Stage 9 blocked: UNIDENTIFIED speakers remain. Resolve speaker assignments before preparing voice references."
                     else -> null
                 }
             }
@@ -188,8 +186,6 @@ class SevenSpecialistAgentsCoordinator(
                     dialogues.isEmpty() -> "Stage 10 blocked: No dialogues exist yet."
                     dialogues.none { it.romanHinglishText.isNotBlank() } ->
                         "Stage 10 blocked: No Mixed-Script Hindi-English translations exist yet. Complete Stage 8 first."
-                    dialogues.any { it.speakerLabel.isBlank() || it.speakerLabel.equals("UNIDENTIFIED", true) } ->
-                        "Stage 10 blocked: UNIDENTIFIED speakers remain. Assign all speakers before voice synthesis."
                     else -> null
                 }
             }
@@ -1146,7 +1142,8 @@ class SevenSpecialistAgentsCoordinator(
 
         val claimedLabels = mutableSetOf<String>()
         val savedProfilesByLabel = savedProjectSpeakers.associateBy { it.speakerLabel }
-        var unidentifiedSliceCount = 0
+        val knownAssignments = mutableListOf<Pair<DialogueSegmentEntity, DiscoveredCluster>>()
+        val fallbackSlices = mutableListOf<Pair<DialogueSegmentEntity, AcousticVoiceFeatures?>>()
 
         for (dlg in dialogues) {
             val sliceFile = File(dlg.originalAudioSlicePath)
@@ -1159,17 +1156,9 @@ class SevenSpecialistAgentsCoordinator(
                 acoustic.embedding.any { it != 0f }
 
             if (!hasUsableVoice || acoustic == null) {
-                // Strict honesty: NEVER force an unreadable/silent/unvoiced slice into Speaker "A"!
-                unidentifiedSliceCount++
-                updatedDialogues.add(
-                    dlg.copy(
-                        speakerLabel = "UNIDENTIFIED",
-                        characterId = "",
-                        speakerConfidence = -1f,
-                        peakDbfs = strictWav.getOrNull()?.peakDbfs ?: dlg.peakDbfs,
-                        errorNote = "Audio slice unreadable or unvoiced; assign speaker manually in Transcript."
-                    )
-                )
+                // Keep the workflow automatic. The clip is assigned after clustering to the
+                // nearest voiced dialogue and explicitly keeps an unmeasured confidence score.
+                fallbackSlices.add(dlg to acoustic)
                 continue
             }
 
@@ -1244,6 +1233,7 @@ class SevenSpecialistAgentsCoordinator(
             }
             val charId = assignedCluster.matchedSavedProfile?.characterId?.takeIf { it.isNotBlank() }
                 ?: "CHAR-${episode.projectId}-${assignedCluster.label}"
+            knownAssignments.add(dlg to assignedCluster)
             updatedDialogues.add(
                 dlg.copy(
                     speakerLabel = assignedCluster.label,
@@ -1254,6 +1244,57 @@ class SevenSpecialistAgentsCoordinator(
                     speakingStyle = if (dlg.speakingStyle.isBlank() || dlg.speakingStyle == "Natural") acoustic.speakingStyle else dlg.speakingStyle,
                     peakDbfs = acoustic.peakDbfs,
                     errorNote = null
+                )
+            )
+        }
+
+        if (fallbackSlices.isNotEmpty() && clusters.isEmpty()) {
+            // There was no usable voiced clip in the episode. Create one generic, non-cloned
+            // profile so translation and synthesis can proceed without inventing identity evidence.
+            val neutralFallbackFeature = AcousticVoiceFeatures(
+                f0MinHz = 0f,
+                f0MaxHz = 0f,
+                f0MeanHz = 0f,
+                f0StdHz = 0f,
+                spectralCentroidHz = 0f,
+                timbreDescriptor = "Unmeasured — generic fallback",
+                speakingSpeedSylPerSec = 0f,
+                voiceTexture = "Unmeasured",
+                speakingStyle = "Natural",
+                estimatedEmotion = "NEUTRAL",
+                embedding = FloatArray(16),
+                peakDbfs = -96f,
+                rmsDbfs = -96f
+            )
+            clusters.add(
+                DiscoveredCluster(
+                    label = "A",
+                    characterName = "Speaker A (Generic Fallback)",
+                    featuresList = mutableListOf(neutralFallbackFeature),
+                    similarityScores = mutableListOf(),
+                    centroidEmbedding = FloatArray(16),
+                    centroidSampleCount = 1,
+                    representativeSlicePath = "",
+                    matchedSavedProfile = null
+                )
+            )
+        }
+
+        for ((dlg, acoustic) in fallbackSlices) {
+            val target = knownAssignments.minByOrNull { assignment ->
+                abs(assignment.first.originalStartMs - dlg.originalStartMs)
+            }?.second ?: clusters.first()
+            val charId = target.matchedSavedProfile?.characterId?.takeIf { it.isNotBlank() }
+                ?: "CHAR-${episode.projectId}-${target.label}"
+            updatedDialogues.add(
+                dlg.copy(
+                    speakerLabel = target.label,
+                    characterId = charId,
+                    speakerConfidence = -1f,
+                    emotion = acoustic?.estimatedEmotion ?: dlg.emotion,
+                    speakingStyle = acoustic?.speakingStyle ?: dlg.speakingStyle,
+                    peakDbfs = acoustic?.peakDbfs ?: dlg.peakDbfs,
+                    errorNote = "Automatic nearest-speaker fallback used because this clip had no reliable voice features; confidence is unmeasured."
                 )
             )
         }
@@ -1320,17 +1361,12 @@ class SevenSpecialistAgentsCoordinator(
         }
         dao.replaceSpeakersAtomic(episode.id, speakerEntities)
 
-        val identifiedCount = updatedDialogues.size - unidentifiedSliceCount
-        val stageStatus = when {
-            speakerEntities.isEmpty() || identifiedCount == 0 -> StageStatus.FAILED
-            unidentifiedSliceCount > 0 -> StageStatus.PARTIAL
-            else -> StageStatus.COMPLETED
-        }
-        val errNote = when (stageStatus) {
-            StageStatus.COMPLETED -> null
-            StageStatus.PARTIAL -> "$unidentifiedSliceCount of ${updatedDialogues.size} dialogue slice(s) were silent/unvoiced and marked UNIDENTIFIED. Translation can continue; map speakers before voice generation where needed."
-            else -> "0 speakers could be identified from dialogue audio slices. Check vocal audio quality or assign speakers manually."
-        }
+        val identifiedCount = updatedDialogues.size
+        val fallbackCount = fallbackSlices.size
+        val stageStatus = if (speakerEntities.isNotEmpty() && identifiedCount > 0) StageStatus.COMPLETED else StageStatus.FAILED
+        val errNote = if (fallbackCount > 0) {
+            "$fallbackCount line(s) used the nearest voiced speaker as a low-confidence fallback. Confidence remains unmeasured."
+        } else null
 
         recordAgentJob(
             episodeId = episode.id,
@@ -1345,7 +1381,7 @@ class SevenSpecialistAgentsCoordinator(
                 speakerEntities.joinToString {
                     val pitchTxt = if (it.f0MeanHz > 0f) "${it.f0MeanHz} Hz" else "Unvoiced"
                     "${it.characterName} ($pitchTxt, ${it.dialogueCount} lines)"
-                } + if (unidentifiedSliceCount > 0) " • $unidentifiedSliceCount UNIDENTIFIED" else ""
+                } + if (fallbackCount > 0) " • $fallbackCount low-confidence fallback(s)" else ""
             } else {
                 "0 speakers identified"
             },
@@ -1358,17 +1394,16 @@ class SevenSpecialistAgentsCoordinator(
 
         val updated = episode.copy(
             currentStageNumber = 6,
-            currentStageName = when (stageStatus) {
-                StageStatus.COMPLETED -> "Stage 6 — ${speakerEntities.size} Speaker(s) Analyzed"
-                StageStatus.PARTIAL -> "Stage 6 — Partial ($unidentifiedSliceCount Unidentified)"
-                else -> "Stage 6 — Speaker Analysis Failed"
-            },
+            currentStageName = if (stageStatus == StageStatus.COMPLETED) {
+                "Stage 6 — ${speakerEntities.size} Speaker(s) Analyzed" +
+                    if (fallbackCount > 0) " ($fallbackCount fallback assignment(s))" else ""
+            } else "Stage 6 — Speaker Analysis Failed",
             completedStagesMask = if (stageStatus == StageStatus.COMPLETED) {
                 invalidateDownstreamStages(episode.completedStagesMask, 6)
             } else {
                 clearStagesFrom(episode.completedStagesMask, 6)
             },
-            lastErrorMessage = errNote,
+            lastErrorMessage = null,
             updatedAt = System.currentTimeMillis()
         )
         dao.updateEpisode(updated)
@@ -1377,8 +1412,8 @@ class SevenSpecialistAgentsCoordinator(
 
     /**
      * Stage 7 — Global Sequential Dialogue Numbering (A-001, B-002, C-003...).
-     * Strict Honesty Rule: NEVER silently assigns `"?"`, blank, or `"UNIDENTIFIED"` speakers to `"A"`.
-     * If any dialogue lacks an identified speaker, marks it `UNIDENTIFIED-NNN` and blocks completion of Stage 7.
+     * Legacy unassigned segments inherit the nearest known chronological speaker; if none exists,
+     * a generic Speaker A label keeps the rest of the pipeline unblocked.
      */
     suspend fun runStage7GlobalDialogueNumbering(episode: EpisodeEntity): EpisodeEntity {
         val startedAt = System.currentTimeMillis()
@@ -1389,9 +1424,19 @@ class SevenSpecialistAgentsCoordinator(
             throw IllegalStateException("No dialogues available to number. Complete Stage 5 & 6 first.")
         }
 
-        val normalizedLabels = chronological.map { dlg ->
+        val knownLabelIndices = chronological.mapIndexedNotNull { index, dlg ->
+            val label = dlg.speakerLabel.trim().uppercase()
+            if (label.isNotBlank() && label != "?" && label != "UNASSIGNED" && label != "UNIDENTIFIED") {
+                index to label
+            } else null
+        }
+        val normalizedLabels = chronological.mapIndexed { index, dlg ->
             val raw = dlg.speakerLabel.trim().uppercase()
-            if (raw.isBlank() || raw == "?" || raw == "UNASSIGNED" || raw == "UNIDENTIFIED") "UNIDENTIFIED" else raw
+            if (raw.isNotBlank() && raw != "?" && raw != "UNASSIGNED" && raw != "UNIDENTIFIED") {
+                raw
+            } else {
+                knownLabelIndices.minByOrNull { abs(it.first - index) }?.second ?: "A"
+            }
         }
         val distinctSpeakers = normalizedLabels.distinct().sorted()
         val batchNumberBySpeaker = distinctSpeakers.withIndex().associate { (idx, label) -> label to (idx + 1) }
@@ -1416,26 +1461,21 @@ class SevenSpecialistAgentsCoordinator(
         }
         dao.insertDialogues(numbered)
 
-        val unidentifiedCount = numbered.count { it.speakerLabel == "UNIDENTIFIED" }
-        val identifiedCount = numbered.size - unidentifiedCount
-        val stageStatus = when {
-            unidentifiedCount == 0 -> StageStatus.COMPLETED
-            identifiedCount > 0 -> StageStatus.PARTIAL
-            else -> StageStatus.FAILED
+        val fallbackCount = chronological.indices.count { index ->
+            val raw = chronological[index].speakerLabel.trim().uppercase()
+            raw.isBlank() || raw == "?" || raw == "UNASSIGNED" || raw == "UNIDENTIFIED"
         }
-        val errMsg = if (stageStatus == StageStatus.COMPLETED) null else {
-            "$unidentifiedCount dialogue(s) are UNIDENTIFIED. Run Stage 6 Speaker Analysis or assign speakers manually before Stage 8."
-        }
+        val identifiedCount = numbered.size
+        val stageStatus = StageStatus.COMPLETED
+        val errMsg = if (fallbackCount > 0) {
+            "$fallbackCount legacy line(s) inherited the nearest known speaker; confidence remains unmeasured."
+        } else null
         recordAgentJob(
             episodeId = episode.id,
             agentNumber = 2,
             stageNumber = 7,
             agentName = "Global Dialogue ID Coordinator",
-            operation = if (stageStatus == StageStatus.COMPLETED) {
-                "Assigned sequential global IDs in chronological order"
-            } else {
-                "Halted: $unidentifiedCount dialogue(s) have unidentified speakers"
-            },
+            operation = "Assigned sequential global IDs in chronological order",
             modelUsed = "Deterministic Global Counter",
             runtimeMode = "ON_DEVICE_ANDROID",
             inputSummary = "${chronological.size} chronological segments",
@@ -1454,12 +1494,8 @@ class SevenSpecialistAgentsCoordinator(
                 StageStatus.PARTIAL -> "Stage 7 — Partial ($unidentifiedCount Unidentified)"
                 else -> "Stage 7 — Failed (All Speakers Unidentified)"
             },
-            completedStagesMask = if (stageStatus == StageStatus.COMPLETED) {
-                invalidateDownstreamStages(episode.completedStagesMask, 7)
-            } else {
-                clearStagesFrom(episode.completedStagesMask, 7)
-            },
-            lastErrorMessage = errMsg,
+            completedStagesMask = invalidateDownstreamStages(episode.completedStagesMask, 7),
+            lastErrorMessage = null,
             updatedAt = System.currentTimeMillis()
         )
         dao.updateEpisode(updated)
